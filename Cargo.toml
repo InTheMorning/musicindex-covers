@@ -25,9 +25,9 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 fs4 = "1.1"
 httpdate = "1"
-musicindex-feed = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee" }
-musicindex-runner-common = { path = "../runner-common" }
-musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee" }
+musicindex-feed = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "24f384e421e55030aececf72c31df584a0cdc970" }
+musicindex-runner-common = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "24f384e421e55030aececf72c31df584a0cdc970" }
+musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "24f384e421e55030aececf72c31df584a0cdc970" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt"] }
@@ -37,7 +37,7 @@ url = "2"
 unsafe_code = "forbid"
 
 [dev-dependencies]
-musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee", features = ["test-support"] }
+musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "24f384e421e55030aececf72c31df584a0cdc970", features = ["test-support"] }
 png = "0.18"
 tempfile = "3"
 wiremock = "0.6"
