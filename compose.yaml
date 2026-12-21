@@ -1,0 +1,40 @@
+name: musicindex-covers
+
+services:
+  covers:
+    build: .
+    image: musicindex-covers
+    restart: unless-stopped
+    # Limit the log to three files of 20 MB each.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    # The runner has no new privileges and no Linux capabilities.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # The runner writes to the mounted folders only.
+    read_only: true
+    user: "10001:10001"
+    volumes:
+      - "/srv/http/musicindex/art:/art"
+      - covers-state:/state
+    environment:
+      # Folder for the cover copies.
+      COVERS_OUT: /art
+      # SQLite state file.
+      COVERS_STATE: /state/covers.sqlite
+      # Folder for the SQLite temporary files.
+      SQLITE_TMPDIR: /state
+    mem_limit: 384m
+    # Use the memory limit as the total limit to prevent swap use.
+    memswap_limit: 384m
+    cpus: 0.5
+    # Tell the kernel to prefer this service when memory is low.
+    oom_score_adj: 1000
+
+volumes:
+  covers-state:
