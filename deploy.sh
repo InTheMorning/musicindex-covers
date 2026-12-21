@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$#" -ne 1 || ! "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    printf 'Use deploy.sh VERSION. For example, use deploy.sh 0.2.1.\n' >&2
+    printf 'Use deploy.sh VERSION. For example, use deploy.sh 0.2.2.\n' >&2
     exit 1
 fi
 version="$1"
