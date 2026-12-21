@@ -36,6 +36,7 @@ Install `rsync` on your computer and on the VPS. Make sure you can connect to th
 | `COVERS_CONTACT_URL` | `https://musicindex.org` | Optional contact URL override. |
 | `COVERS_IMAGE` | `ghcr.io/inthemorning/musicindex-covers` | Image name in the Compose `.env` file. |
 | `COVERS_VERSION` | Required | Image tag in the Compose `.env` file. The script sets it from the command argument. |
+| `DEPLOY_WAIT_SECONDS` | `1800` | Longest time that the script waits for the image. |
 
 1. Install Docker with Compose on the VPS.
 2. Copy `deploy.env.example` to `deploy.env`.
@@ -49,10 +50,22 @@ Install `rsync` on your computer and on the VPS. Make sure you can connect to th
 5. Use the deploy script from your computer. Use the version of a published image.
 
    ```sh
-   ./deploy.sh 0.1.0
+   ./deploy.sh 0.2.0
    ```
 
-The script transfers `compose.yaml` and writes `.env` on the VPS. It pulls the image before it updates the container.
+The script transfers `compose.yaml` to the VPS. Then it pulls the image on the VPS.
+It writes `.env` and updates the container only after the VPS has the image.
+
+You can start the script immediately after you push the tag of a release.
+While the VPS cannot pull the image, the script tries again each 15 seconds.
+For an image from `ghcr.io`, the script also reads the state of the Release run of the tag from GitHub.
+The script uses `curl` and the `origin` remote of this folder for that check.
+It stops with a message in these conditions:
+
+- GitHub has no Release run for the tag after 60 seconds.
+- The Release run failed.
+- The Release run is complete, but the VPS cannot pull the image.
+- The time of `DEPLOY_WAIT_SECONDS` is over.
 
 ## Count the covers in the state
 

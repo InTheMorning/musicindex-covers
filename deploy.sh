@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$#" -ne 1 || ! "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    printf 'Use deploy.sh VERSION. For example, use deploy.sh 0.1.0.\n' >&2
+    printf 'Use deploy.sh VERSION. For example, use deploy.sh 0.2.0.\n' >&2
     exit 1
 fi
 version="$1"
@@ -46,6 +46,93 @@ write_setting() {
     printf "%s='%s'\n" "$1" "$2"
 }
 
+# Gives the GitHub repository of this folder as OWNER/NAME, or nothing.
+github_repository() {
+    local url
+    url="$(git -C "$script_dir" remote get-url origin 2>/dev/null)" || return 0
+    if [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]%.git}"
+    fi
+}
+
+# Gives the state of the Release run of the tag: none, running, success, failed or unknown.
+release_state() {
+    local repository="$1" answer
+    answer="$(curl -fsS --max-time 15 -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/$repository/actions/runs?branch=v$version&event=push&per_page=1" \
+        2>/dev/null)" || { printf 'unknown'; return 0; }
+    if grep -Eq '"total_count": *0[^0-9]' <<<"$answer"; then
+        printf 'none'
+    elif grep -Eq '"conclusion": *"success"' <<<"$answer"; then
+        printf 'success'
+    elif grep -Eq '"conclusion": *"[a-z_]+"' <<<"$answer"; then
+        printf 'failed'
+    elif grep -Eq '"status": *"[a-z_]+"' <<<"$answer"; then
+        printf 'running'
+    else
+        printf 'unknown'
+    fi
+}
+
+# Pulls the image on the VPS. Waits while the Release workflow of GitHub makes the image.
+wait_for_image() {
+    local settings repository="" state error waited=0 told=0 complete=0
+    local limit="${DEPLOY_WAIT_SECONDS:-1800}" pause=15
+    # The environment has priority over the .env file of an earlier deploy.
+    settings="COVERS_VERSION=$(quote_remote_path "$version")"
+    settings+=" COVERS_ART_DIR=$(quote_remote_path "$COVERS_ART_DIR")"
+    if [[ -n "$GHCR_PREFIX" ]]; then
+        settings+=" COVERS_IMAGE=$(quote_remote_path "$GHCR_PREFIX/musicindex-covers")"
+    fi
+    # The run of GitHub tells nothing about an image in a different registry.
+    if [[ -z "$GHCR_PREFIX" || "$GHCR_PREFIX" == ghcr.io/* ]] && command -v curl >/dev/null; then
+        repository="$(github_repository)"
+    fi
+    while ! error="$(ssh -- "$VPS" "cd -- $remote_deploy_dir && $settings docker compose pull --quiet" 2>&1)"; do
+        state=unknown
+        if [[ -n "$repository" ]]; then
+            state="$(release_state "$repository")"
+        fi
+        case "$state" in
+            none)
+                # GitHub can show a new run some seconds after the push of the tag.
+                if ((waited >= 60)); then
+                    printf 'GitHub has no Release run for the tag v%s. Push the tag, then use this script again.\n' "$version" >&2
+                    exit 1
+                fi
+                ;;
+            failed)
+                printf 'The Release run of GitHub for the tag v%s failed. No image exists.\n' "$version" >&2
+                printf 'Read the run at https://github.com/%s/actions.\n' "$repository" >&2
+                exit 1
+                ;;
+            success)
+                # The run can end between the pull and this check, so one more pull follows.
+                if ((complete == 0)); then
+                    complete=1
+                    continue
+                fi
+                printf 'The Release run of GitHub is complete, but the VPS cannot pull the image.\n%s\n' "$error" >&2
+                exit 1
+                ;;
+        esac
+        if ((waited >= limit)); then
+            printf 'The VPS cannot pull the image after %s seconds.\n%s\n' "$waited" "$error" >&2
+            exit 1
+        fi
+        if ((told == 0)); then
+            printf 'The VPS cannot pull the image of version %s. The script tries again each %s seconds.\n' "$version" "$pause" >&2
+            told=1
+        fi
+        if [[ "$state" == running ]]; then
+            printf 'The Release run of GitHub is in progress. %s seconds.\n' "$waited" >&2
+        fi
+        sleep "$pause"
+        waited=$((waited + pause))
+    done
+    printf 'The VPS has the image of version %s.\n' "$version"
+}
+
 remote_art_dir="$(quote_remote_path "$COVERS_ART_DIR")"
 remote_deploy_dir="$(quote_remote_path "$VPS_DIR")"
 if ! ssh -- "$VPS" "test -d $remote_art_dir"; then
@@ -57,6 +144,10 @@ fi
 
 ssh -- "$VPS" "mkdir -p -- $remote_deploy_dir"
 rsync -av --secluded-args -- "$script_dir/compose.yaml" "$VPS:$VPS_DIR/"
+
+# The script writes .env only after the VPS has the image. An .env file with a version that
+# has no image prevents a start of the runner.
+wait_for_image
 
 {
     write_setting COVERS_VERSION "$version"
@@ -73,7 +164,6 @@ rsync -av --secluded-args -- "$script_dir/compose.yaml" "$VPS:$VPS_DIR/"
 } | ssh -- "$VPS" "cd -- $remote_deploy_dir && cat > .env"
 
 ssh -- "$VPS" "cd -- $remote_deploy_dir &&
-    docker compose pull &&
     docker compose up -d &&
     docker compose ps &&
     docker compose logs --tail 20 covers"
