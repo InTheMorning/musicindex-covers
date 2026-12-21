@@ -5,7 +5,7 @@ It stores its state in SQLite and checks the originals for changes.
 The runner starts a run at startup and then starts one each hour. Use `--once` for one run.
 The runner uses the AGPL-3.0-only license. [LICENSE](LICENSE)
 
-ADR 0137 defines the cover addresses, image rules and limits. [ADR 0137](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0137-a-cover-runner-makes-small-copies-of-the-covers.md)
+ADR 0161 defines the cover addresses, image rules and limits. [ADR 0161](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0161-the-cover-runner-and-the-copies-of-the-covers.md)
 
 ADR 0160 defines the repository, release and deployment rules. [ADR 0160](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0160-the-cover-runner-lives-in-its-own-public-repository.md)
 
@@ -53,6 +53,31 @@ Install `rsync` on your computer and on the VPS. Make sure you can connect to th
    ```
 
 The script transfers `compose.yaml` and writes `.env` on the VPS. It pulls the image before it updates the container.
+
+## Count the covers in the state
+
+Use these counts before and after a change of the copy rules (ADR 0161 R-COVER-5 item 9 and R-COVER-8).
+The image has no `sqlite3` command. Copy the state file from the container, then read the copy.
+Use these commands in the runner folder on the VPS.
+
+```sh
+docker compose cp covers:/state/covers.sqlite covers-copy.sqlite
+```
+
+This command gives the count of the covers with a URL path that ends in `.gif`.
+The first run of a release with schema version 2 downloads each of these covers one time.
+
+```sh
+sqlite3 covers-copy.sqlite "SELECT count(*) FROM covers WHERE done AND lower(CASE WHEN instr(url, '?') > 0 THEN substr(url, 1, instr(url, '?') - 1) ELSE url END) LIKE '%.gif'"
+```
+
+This command gives the total of the bytes of the copies. The limit is 2 GiB.
+
+```sh
+sqlite3 covers-copy.sqlite "SELECT sum(bytes_192 + bytes_512) FROM covers"
+```
+
+Remove `covers-copy.sqlite` after the counts.
 
 ## Build the image locally
 

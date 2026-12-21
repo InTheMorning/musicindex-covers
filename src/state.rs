@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use url::Url;
 
 use crate::{
-    CoverKeys, Validators,
+    COPY_RULES, CoverKeys, Validators,
     catalog::{Feed, Group, Tracks},
 };
 
@@ -61,6 +61,16 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
 ";
 
+/// Version 2 adds the values of R-COVER-5 item 9 sub-item 1. A row from version 1 keeps
+/// these values as NULL, thus as not known.
+const VERSION_2: &str = "
+    ALTER TABLE covers ADD COLUMN original_frames INTEGER;
+    ALTER TABLE covers ADD COLUMN frames_192 INTEGER;
+    ALTER TABLE covers ADD COLUMN frames_512 INTEGER;
+    ALTER TABLE covers ADD COLUMN rules INTEGER;
+    PRAGMA user_version = 2;
+";
+
 /// The SQLite state of the cover runner.
 #[derive(Debug)]
 pub struct State {
@@ -69,7 +79,7 @@ pub struct State {
 }
 
 impl State {
-    /// Opens the SQLite state and creates version 1 if necessary.
+    /// Opens the SQLite state. Creates the schema or changes it to version 2 if necessary.
     ///
     /// # Errors
     /// Returns an error for an unsupported schema version or a SQLite or file error.
@@ -79,8 +89,12 @@ impl State {
         let tx = db.transaction()?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => tx.execute_batch(SCHEMA)?,
-            1 => {}
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(VERSION_2)?;
+            }
+            1 => tx.execute_batch(VERSION_2)?,
+            2 => {}
             _ => anyhow::bail!("The SQLite schema version is unsupported. Version {version}."),
         }
         tx.commit()?;
@@ -153,7 +167,7 @@ impl State {
                 params![group, guid],
             )?;
             // A feed that the complete lists do not give is no user of its feed cover or of
-            // its track covers (ADR 0137 R-COVER-7 item 2).
+            // its track covers (ADR 0161 R-COVER-7 item 2).
             tx.execute(
                 "DELETE FROM uses WHERE feed_group = ? AND guid = ?",
                 params![group, guid],
@@ -247,7 +261,8 @@ impl State {
 
     pub(crate) fn covers(&self, feeds: bool) -> Result<Vec<Cover>> {
         let sql = "SELECT c.key, c.url, c.host, c.done, c.etag, c.last_modified, c.validator_url,
-                          c.last_answer, c.failures, c.next_try, c.bytes_192, c.bytes_512
+                          c.last_answer, c.failures, c.next_try, c.bytes_192, c.bytes_512,
+                          c.original_frames, c.frames_192, c.frames_512, c.rules
                    FROM covers c
                    JOIN uses u ON c.url = u.url
                    JOIN feeds f ON u.feed_group = f.feed_group AND u.guid = f.guid
@@ -271,6 +286,14 @@ impl State {
                     failures: row.get(8)?,
                     next_try: row.get(9)?,
                     bytes: [read_size(row, 10)?, read_size(row, 11)?],
+                    frames: match (row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?) {
+                        (Some(original), Some(small), Some(large), Some(rules)) => Some(Frames {
+                            original,
+                            copies: [small, large],
+                            rules,
+                        }),
+                        _ => None,
+                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -330,18 +353,29 @@ impl State {
         Ok(())
     }
 
+    /// Records a cover as done. `frames` is `None` after a 304, and the frame values stay.
     pub(crate) fn save_copy(
         &self,
         key: &str,
         bytes: [u64; 2],
         values: &Validators,
         now: i64,
+        frames: Option<&Frames>,
     ) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "UPDATE covers SET done = 1, etag = ?2, last_modified = ?3, validator_url = ?4,
              last_answer = ?5, failures = 0, next_try = NULL, bytes_192 = ?6, bytes_512 = ?7 WHERE key = ?1",
             params![key, values.etag, values.last_modified, values.url, now, i64::try_from(bytes[0])?, i64::try_from(bytes[1])?],
         )?;
+        if let Some(frames) = frames {
+            tx.execute(
+                "UPDATE covers SET original_frames = ?2, frames_192 = ?3, frames_512 = ?4, rules = ?5
+                 WHERE key = ?1",
+                params![key, frames.original, frames.copies[0], frames.copies[1], frames.rules],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -364,7 +398,7 @@ impl State {
     /// Counts one day for each cover with no user.
     ///
     /// A cover with no URL is a copy that the run found on disk with no known user. Its count
-    /// starts only after the first track read of each feed (ADR 0137 R-COVER-9 item 4). A cover
+    /// starts only after the first track read of each feed (ADR 0161 R-COVER-9 item 4). A cover
     /// with a URL counts at once, so a feed with failed track reads does not stop each removal.
     pub(crate) fn count_unused(&self, day: i64) -> Result<()> {
         self.db.execute(
@@ -411,6 +445,39 @@ pub(crate) struct Cover {
     pub(crate) failures: u32,
     pub(crate) next_try: Option<i64>,
     pub(crate) bytes: [u64; 2],
+    /// `None` for a row from before schema version 2 that has no decode since then.
+    pub(crate) frames: Option<Frames>,
+}
+
+/// The frame values of a cover (R-COVER-5 item 9 sub-item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Frames {
+    /// The frame count of the original.
+    pub(crate) original: u32,
+    /// The frame count of each copy, in the order of `SIDES`.
+    pub(crate) copies: [u32; 2],
+    /// The rule version of the copies.
+    pub(crate) rules: u32,
+}
+
+impl Cover {
+    /// Tells if a change of the copy rules makes the cover due (R-COVER-5 item 9).
+    pub(crate) fn remake_due(&self) -> bool {
+        if !self.done {
+            return false;
+        }
+        match &self.frames {
+            Some(frames) => {
+                frames.rules < COPY_RULES && frames.original >= 2 && frames.copies.contains(&1)
+            }
+            // The values are not known. The decode records them, so the cover is due one time.
+            None => Url::parse(&self.url).is_ok_and(|url| {
+                url.path()
+                    .get(url.path().len().saturating_sub(4)..)
+                    .is_some_and(|end| end.eq_ignore_ascii_case(".gif"))
+            }),
+        }
+    }
 }
 
 pub(crate) fn host(url: &str) -> Option<String> {
@@ -472,4 +539,55 @@ fn add_use(
 fn read_size(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let bytes = row.get::<_, i64>(index)?;
     u64::try_from(bytes).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_1_state_gets_the_frame_columns_and_keeps_its_rows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let path = dir.path().join("old.sqlite");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute(
+            "INSERT INTO covers (key, url, host, done, etag, bytes_192, bytes_512)
+             VALUES ('k', 'https://one.example/a.gif', 'one.example', 1, 'tag', 10, 20)",
+            [],
+        )
+        .unwrap();
+        drop(old);
+
+        let columns = "user_version, key, done, etag, bytes_192, bytes_512, original_frames, \
+                       frames_192, frames_512, rules";
+        let read = |state: &State| {
+            state
+                .db
+                .query_row(
+                    &format!("SELECT {columns} FROM covers, pragma_user_version"),
+                    [],
+                    |row| {
+                        Ok((
+                            (row.get::<_, u32>(0)?, row.get::<_, String>(1)?),
+                            (row.get::<_, bool>(2)?, row.get::<_, String>(3)?),
+                            (row.get::<_, i64>(4)?, row.get::<_, i64>(5)?),
+                            [6, 7, 8, 9].map(|index| row.get::<_, Option<u32>>(index).unwrap()),
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let expected = (
+            (2, "k".to_owned()),
+            (true, "tag".to_owned()),
+            (10, 20),
+            [None; 4],
+        );
+        assert_eq!(read(&State::open(&path).unwrap()), expected);
+        // A second open finds version 2 and changes nothing.
+        assert_eq!(read(&State::open(&path).unwrap()), expected);
+    }
 }

@@ -14,10 +14,10 @@ use musicindex_runner_common::{files::write_atomic, index::IndexReader, settings
 use url::Url;
 
 use crate::{
-    DecodeLimits, DecodeOutcome, State,
+    COPY_RULES, DecodeLimits, DecodeOutcome, SIDES, SideResult, State,
     catalog::{self, Catalog, Feed, Group},
     output_dir, run_decode,
-    state::{Cover, TrackState, host, valid_key},
+    state::{Cover, Frames, TrackState, host, valid_key},
 };
 
 const DAY: i64 = 86_400;
@@ -333,6 +333,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             Some(retry) => retry <= self.timestamp(),
             None => {
                 !cover.done
+                    || cover.remake_due()
                     || cover
                         .last_answer
                         .is_none_or(|last| last < last_check(&cover.key, self.inputs.now))
@@ -361,7 +362,10 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
 
     fn download(&mut self, cover: &Cover) -> Result<()> {
         let folder = self.version_dir.join(&cover.key);
+        // A cover that is due because of the copy rules gets a request with no condition,
+        // because a 304 gives no original to decode (R-COVER-5 item 9).
         let validators = (cover.done
+            && !cover.remake_due()
             && cover.validators.url.is_some()
             && (cover.validators.etag.is_some() || cover.validators.last_modified.is_some()))
         .then_some(&cover.validators);
@@ -373,6 +377,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                     cover.bytes,
                     &cover.validators,
                     answered_at,
+                    None,
                 );
             }
             self.inputs.state.start_publish(&cover.key)?;
@@ -434,11 +439,15 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             .state
             .start_decode(&cover.key, now, now + 30 * DAY)?;
         match self.inputs.decoder.decode(&self.original) {
-            DecodeOutcome::Done(_) => {
-                let result = self.publish(cover, folder, values, answered_at);
+            DecodeOutcome::Done {
+                original_frames,
+                sides,
+            } => {
+                let result = copy_frames(original_frames, &sides)
+                    .and_then(|frames| self.publish(cover, folder, values, answered_at, &frames));
                 if result.is_err() {
                     // The decode did not stop, so the 30-day wait of a stopped decode does not
-                    // apply (ADR 0137 R-COVER-6 item 4). The next run tries again.
+                    // apply (ADR 0161 R-COVER-6 item 4). The next run tries again.
                     self.inputs.state.defer_publish(&cover.key, now)?;
                 }
                 result
@@ -470,6 +479,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         folder: &Path,
         values: &Validators,
         answered_at: i64,
+        frames: &Frames,
     ) -> Result<()> {
         let decoded = output_dir(&self.original);
         let bytes = copy_sizes(&decoded)?;
@@ -504,7 +514,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         }
         self.inputs
             .state
-            .save_copy(&cover.key, bytes, values, answered_at)?;
+            .save_copy(&cover.key, bytes, values, answered_at, Some(frames))?;
         self.report.published += 1;
         Ok(())
     }
@@ -546,7 +556,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         for key in self.inputs.state.expired()? {
             let folder = self.version_dir.join(&key);
             // The row goes first. When a file removal then fails, the next run finds the copy
-            // on disk as a copy with no known user (ADR 0137 R-COVER-9 item 4).
+            // on disk as a copy with no known user (ADR 0161 R-COVER-9 item 4).
             self.inputs.state.forget_cover(&key)?;
             self.report.removed += 1;
             match fs::symlink_metadata(&folder) {
@@ -642,6 +652,23 @@ fn track_plan<'a>(
             }
         })
         .collect())
+}
+
+/// Gives the frame values of a decode for the state (R-COVER-5 item 9 sub-item 1).
+fn copy_frames(original: u32, sides: &[SideResult]) -> Result<Frames> {
+    let mut copies = [0; 2];
+    for (frames, side) in copies.iter_mut().zip(SIDES) {
+        *frames = sides
+            .iter()
+            .find(|result| result.side == side)
+            .map(|result| result.frames)
+            .context("The decoder did not report both copies.")?;
+    }
+    Ok(Frames {
+        original,
+        copies,
+        rules: COPY_RULES,
+    })
 }
 
 fn backoff(failures: u32, max_days: i64) -> i64 {

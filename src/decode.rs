@@ -1,4 +1,4 @@
-//! The decode of one original into its two copies (ADR 0137 R-COVER-2 and R-COVER-6).
+//! The decode of one original into its two copies (ADR 0161 R-COVER-2 and R-COVER-6).
 //!
 //! The functions here run inside the decode process. They keep at most one decoded
 //! frame in memory at a time.
@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
@@ -37,6 +38,12 @@ const MAX_STEP_DOUBLES: u32 = 2;
 
 /// The default size limits of an animated copy, in the order of `SIDES` (R-COVER-2 item 4).
 pub const DEFAULT_BYTE_LIMITS: [u64; 2] = [1024 * 1024, 4 * 1024 * 1024];
+
+/// The version of the rules that make a copy.
+///
+/// Increase it when a rule change can give an animated copy where the rules before gave a
+/// still copy. The runner then makes these copies again (R-COVER-5 item 9).
+pub const COPY_RULES: u32 = 2;
 
 /// The kind of a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +76,17 @@ pub struct DecodeOptions {
     pub max_address_space: u64,
     /// The size limits of an animated copy, in the order of `SIDES`.
     pub byte_limits: [u64; 2],
+    /// A try with fewer frames starts only before this time of the decode (R-COVER-6 item 3).
+    pub further_try_time: Duration,
+}
+
+/// The copies of one original.
+#[derive(Debug)]
+pub struct Decoded {
+    /// The count of the frames of the original. A still original has one frame.
+    pub original_frames: u32,
+    /// The two copies, in the order of `SIDES`.
+    pub copies: Vec<SideCopy>,
 }
 
 /// Why a decode gave no copy.
@@ -498,7 +516,8 @@ fn animated(
     format: ImageFormat,
     first: Anim,
     options: &DecodeOptions,
-) -> Result<Vec<SideCopy>, DecodeError> {
+    start: Instant,
+) -> Result<Decoded, DecodeError> {
     // The count pass decodes only. An encode is much slower than a decode, so the frames
     // that the copy does not keep are never encoded (R-COVER-6 item 3).
     let count = count_frames(first, options)?;
@@ -525,10 +544,17 @@ fn animated(
                     })
                 }
                 // A copy over its limit gets a pass with the step doubled, each side
-                // separately. A pass that can keep only one frame does not run.
-                Some(_) if doubles < MAX_STEP_DOUBLES && result.kept > 2 => over_limit.push(side),
-                // The last pass was over the limit, or only one frame stays: a still copy
-                // of the first frame (R-COVER-2 item 6).
+                // separately. A pass that can keep only one frame does not run. A pass
+                // also does not start late in the time limit (R-COVER-6 item 3).
+                Some(_)
+                    if doubles < MAX_STEP_DOUBLES
+                        && result.kept > 2
+                        && start.elapsed() < options.further_try_time =>
+                {
+                    over_limit.push(side);
+                }
+                // The last pass was over the limit, only one frame stays, or the time for
+                // a further pass is over: a still copy of the first frame (R-COVER-2 item 6).
                 _ => copies.push(still_copy(&result.first, side)?),
             }
         }
@@ -540,14 +566,17 @@ fn animated(
     }
     // The copies are in the order of `SIDES`.
     copies.sort_by_key(|copy| copy.result.side);
-    Ok(copies)
+    Ok(Decoded {
+        original_frames: count,
+        copies,
+    })
 }
 
 fn still(
     path: &Path,
     format: ImageFormat,
     options: &DecodeOptions,
-) -> Result<Vec<SideCopy>, DecodeError> {
+) -> Result<Decoded, DecodeError> {
     let mut reader = ImageReader::with_format(open(path)?, format);
     reader.limits(limits(options));
     let mut decoder = reader.into_decoder().map_err(|e| refuse(&e))?;
@@ -558,10 +587,14 @@ fn still(
         decoder.icc_profile().ok().flatten(),
     );
     let image = DynamicImage::from_decoder(decoder).map_err(|e| refuse(&e))?;
-    SIDES
+    let copies = SIDES
         .iter()
         .map(|&side| still_copy(&make_square(&image, side, &finish), side))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Decoded {
+        original_frames: 1,
+        copies,
+    })
 }
 
 /// Makes the two copies of one original, in the order of `SIDES`.
@@ -573,11 +606,12 @@ pub fn decode_file(
     path: &Path,
     options: &DecodeOptions,
     on_animated: impl FnOnce(),
-) -> Result<Vec<SideCopy>, DecodeError> {
+) -> Result<Decoded, DecodeError> {
+    let start = Instant::now();
     let format = detect_format(path)?;
     if let Some(anim) = open_anim(path, format, options)? {
         on_animated();
-        return animated(path, format, anim, options);
+        return animated(path, format, anim, options, start);
     }
     still(path, format, options)
 }

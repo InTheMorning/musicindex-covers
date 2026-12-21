@@ -1,4 +1,4 @@
-//! Tests of the decode command (ADR 0137 R-COVER-2 and R-COVER-6).
+//! Tests of the decode command (ADR 0161 R-COVER-2 and R-COVER-6).
 //!
 //! Each test makes its original in code, runs the decode process of the real binary
 //! and decodes the copies again.
@@ -72,12 +72,21 @@ fn decode_with_byte_limits(path: &Path, byte_limits: [u64; 2]) -> (Vec<SideResul
         byte_limits,
         ..DecodeLimits::default()
     };
-    match run_decode_with_exe(Path::new(EXE), path, &limits, None) {
-        DecodeOutcome::Done(sides) => {
+    let (_, sides, files) = decode_with_limits(path, &limits);
+    (sides, files)
+}
+
+/// Runs the decode and gives the frame count of the original, the two results and the two files.
+fn decode_with_limits(path: &Path, limits: &DecodeLimits) -> (u32, Vec<SideResult>, [Vec<u8>; 2]) {
+    match run_decode_with_exe(Path::new(EXE), path, limits, None) {
+        DecodeOutcome::Done {
+            original_frames,
+            sides,
+        } => {
             let out = output_dir(path);
             let a = fs::read(out.join("192.webp")).expect("copy 192");
             let b = fs::read(out.join("512.webp")).expect("copy 512");
-            (sides, [a, b])
+            (original_frames, sides, [a, b])
         }
         other => panic!("the decode gave {other:?}"),
     }
@@ -425,9 +434,14 @@ fn original_of_720_frames_runs_through_the_limits() {
     // The limits are the defaults of R-COVER-6: 256 MiB, and 120 s for an animated original.
     let outcome = run_decode_with_exe(Path::new(EXE), &path, &DecodeLimits::default(), None);
     eprintln!("720 frames: {:?}", start.elapsed());
-    let DecodeOutcome::Done(sides) = outcome else {
+    let DecodeOutcome::Done {
+        original_frames,
+        sides,
+    } = outcome
+    else {
         panic!("the decode gave {outcome:?}");
     };
+    assert_eq!(original_frames, 720);
     let expected = stepped_times(&all, 5);
     assert_eq!(expected.len(), 144);
     for side in &sides {
@@ -546,6 +560,25 @@ fn copy_over_its_limit_at_three_tries_is_a_still_copy_of_the_first_frame() {
     let (path, _) = sixteen_frames(&dir);
     let [_, _, quarter] = try_sizes(&path);
     let (sides, files) = decode_with_byte_limits(&path, [quarter - 1; 2]);
+    check_still_copy_of(&sides, &files, &moving_frame(64, 0));
+}
+
+#[test]
+fn copy_over_its_limit_after_the_time_for_a_further_try_is_a_still_copy() {
+    let dir = TempDir::new("late");
+    let (path, _) = sixteen_frames(&dir);
+    let [full, _, _] = try_sizes(&path);
+    // With the default time, these size limits give a copy with a half of the frames.
+    // Here the time for a further try is over when the first try ends (R-COVER-6 item 3).
+    let limits = DecodeLimits {
+        still_time: LIMIT,
+        animated_time: LIMIT,
+        further_try_time: Duration::ZERO,
+        byte_limits: [full - 1; 2],
+        ..DecodeLimits::default()
+    };
+    let (original_frames, sides, files) = decode_with_limits(&path, &limits);
+    assert_eq!(original_frames, 16);
     check_still_copy_of(&sides, &files, &moving_frame(64, 0));
 }
 

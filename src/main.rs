@@ -12,16 +12,18 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use musicindex_covers::{
-    DEFAULT_BYTE_LIMITS, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DEFAULT_STILL_TIME_LIMIT,
-    DecodeError, DecodeOptions, GuardedOriginals, LibCoverKeys, ProcessDecoder, Report, RunInputs,
-    RunOptions, RunReport, SIDES, State, available_space, cover_user_agent, decode_file, run,
+    DEFAULT_BYTE_LIMITS, DEFAULT_FURTHER_TRY_TIME, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS,
+    DEFAULT_STILL_TIME_LIMIT, DecodeError, DecodeOptions, GuardedOriginals, LibCoverKeys,
+    ProcessDecoder, Report, RunInputs, RunOptions, RunReport, SIDES, State, available_space,
+    cover_user_agent, decode_file, run,
 };
 use musicindex_runner_common::{fetch::GuardAdapter, settings::setting};
 
 const USAGE: &str = "usage: musicindex-covers [--once]\n       \
 musicindex-covers decode --input FILE --out DIR \
 [--max-pixels N] [--max-address-space BYTES] \
-[--max-bytes-192 BYTES] [--max-bytes-512 BYTES] [--still-time-limit-ms MS]";
+[--max-bytes-192 BYTES] [--max-bytes-512 BYTES] [--still-time-limit-ms MS] \
+[--further-try-limit-ms MS]";
 const RUN_INTERVAL: Duration = Duration::from_secs(3_600);
 const MAX_INDEX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -33,6 +35,7 @@ struct Args {
     max_address_space: u64,
     byte_limits: [u64; 2],
     still_time_limit: Duration,
+    further_try_time: Duration,
     test_sleep: Option<u64>,
 }
 
@@ -46,6 +49,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut max_address_space = DEFAULT_MAX_ADDRESS_SPACE;
     let mut byte_limits = DEFAULT_BYTE_LIMITS;
     let mut still_time_limit = DEFAULT_STILL_TIME_LIMIT;
+    let mut further_try_time = DEFAULT_FURTHER_TRY_TIME;
     let mut test_sleep = None;
     let mut rest = args[1..].iter();
     while let Some(name) = rest.next() {
@@ -64,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--max-bytes-192" => byte_limits[0] = number(value)?,
             "--max-bytes-512" => byte_limits[1] = number(value)?,
             "--still-time-limit-ms" => still_time_limit = Duration::from_millis(number(value)?),
+            "--further-try-limit-ms" => further_try_time = Duration::from_millis(number(value)?),
             // Hidden argument for the tests: the process waits and does nothing else.
             "--test-sleep" => test_sleep = Some(number(value)?),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -76,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         max_address_space,
         byte_limits,
         still_time_limit,
+        further_try_time,
         test_sleep,
     })
 }
@@ -130,17 +136,18 @@ fn run_decode_command(args: &Args) -> ExitCode {
         max_pixels: args.max_pixels,
         max_address_space: args.max_address_space,
         byte_limits: args.byte_limits,
+        further_try_time: args.further_try_time,
     };
     match decode_file(&args.input, &options, || {
         animated.store(true, Ordering::Relaxed);
     }) {
-        Ok(copies) => {
+        Ok(decoded) => {
             if let Err(error) = fs::create_dir_all(&args.out) {
                 eprintln!("cannot make the output folder: {error}");
                 return ExitCode::from(1);
             }
             let mut sides = Vec::new();
-            for (copy, side) in copies.into_iter().zip(SIDES) {
+            for (copy, side) in decoded.copies.into_iter().zip(SIDES) {
                 let path = args.out.join(format!("{side}.webp"));
                 if let Err(error) = fs::write(&path, &copy.bytes) {
                     eprintln!("cannot write {}: {error}", path.display());
@@ -148,7 +155,10 @@ fn run_decode_command(args: &Args) -> ExitCode {
                 }
                 sides.push(copy.result);
             }
-            print_report(&Report::Done { sides });
+            print_report(&Report::Done {
+                original_frames: decoded.original_frames,
+                sides,
+            });
             ExitCode::SUCCESS
         }
         Err(DecodeError::Refused(reason)) => {

@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_ADDRESS_SPACE: u64 = 268_435_456;
 pub const DEFAULT_STILL_TIME_LIMIT: Duration = Duration::from_secs(30);
 /// The default time limit of an animated original, for all passes together (R-COVER-6 items 2 and 3).
 pub const DEFAULT_ANIMATED_TIME_LIMIT: Duration = Duration::from_secs(120);
+/// The default time for the start of a try with fewer frames: the first half of the time
+/// limit of an animated original (R-COVER-6 item 3).
+pub const DEFAULT_FURTHER_TRY_TIME: Duration = Duration::from_secs(60);
 
 /// The limits of one decode process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,18 +32,21 @@ pub struct DecodeLimits {
     pub still_time: Duration,
     /// The parent stops the decode process after this time.
     pub animated_time: Duration,
+    /// The decode process starts a try with fewer frames only before this time.
+    pub further_try_time: Duration,
     /// The size limits of an animated copy, in the order of `SIDES`.
     pub byte_limits: [u64; 2],
 }
 
 impl Default for DecodeLimits {
-    /// The limits of ADR 0137 R-COVER-2 item 4 and R-COVER-6 item 2.
+    /// The limits of ADR 0161 R-COVER-2 item 4 and R-COVER-6 item 2.
     fn default() -> Self {
         Self {
             max_address_space: DEFAULT_MAX_ADDRESS_SPACE,
             max_pixels: DEFAULT_MAX_PIXELS,
             still_time: DEFAULT_STILL_TIME_LIMIT,
             animated_time: DEFAULT_ANIMATED_TIME_LIMIT,
+            further_try_time: DEFAULT_FURTHER_TRY_TIME,
             byte_limits: DEFAULT_BYTE_LIMITS,
         }
     }
@@ -50,15 +56,24 @@ impl Default for DecodeLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "lowercase")]
 pub enum Report {
-    Done { sides: Vec<SideResult> },
-    Refused { reason: String },
+    Done {
+        original_frames: u32,
+        sides: Vec<SideResult>,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 /// The result of one decode process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeOutcome {
     /// Both copies are in `output_dir(input)`.
-    Done(Vec<SideResult>),
+    Done {
+        /// The count of the frames of the original. A still original has one frame.
+        original_frames: u32,
+        sides: Vec<SideResult>,
+    },
     /// The original goes over a limit or is not readable. No copy exists.
     Refused(String),
     /// The process stopped with no report: memory limit, panic, signal or time limit.
@@ -107,7 +122,7 @@ pub fn run_decode_with_exe(
     let out = output_dir(path);
     let _ = fs::remove_dir_all(&out);
     let outcome = spawn_and_wait(exe, path, &out, limits, test_sleep);
-    if !matches!(outcome, DecodeOutcome::Done(_)) {
+    if !matches!(outcome, DecodeOutcome::Done { .. }) {
         let _ = fs::remove_dir_all(&out);
     }
     outcome
@@ -137,7 +152,9 @@ fn spawn_and_wait(
         .arg("--max-bytes-512")
         .arg(limits.byte_limits[1].to_string())
         .arg("--still-time-limit-ms")
-        .arg(limits.still_time.as_millis().to_string());
+        .arg(limits.still_time.as_millis().to_string())
+        .arg("--further-try-limit-ms")
+        .arg(limits.further_try_time.as_millis().to_string());
     if let Some(seconds) = test_sleep {
         command.arg("--test-sleep").arg(seconds.to_string());
     }
@@ -183,7 +200,16 @@ fn spawn_and_wait(
         .rev()
         .find_map(|line| serde_json::from_str::<Report>(line).ok());
     match (status.code(), report) {
-        (Some(0), Some(Report::Done { sides })) => DecodeOutcome::Done(sides),
+        (
+            Some(0),
+            Some(Report::Done {
+                original_frames,
+                sides,
+            }),
+        ) => DecodeOutcome::Done {
+            original_frames,
+            sides,
+        },
         (Some(2), Some(Report::Refused { reason })) => DecodeOutcome::Refused(reason),
         _ => {
             let tail = String::from_utf8_lossy(&stderr);

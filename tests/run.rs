@@ -7,8 +7,8 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use musicindex_covers::{
-    CoverKeys, DecodeOutcome, Decoder, DiskLimit, OriginalOutcome, Originals, RunInputs,
-    RunOptions, RunReport, State, Validators, output_dir, run,
+    COPY_RULES, CoverKeys, DecodeOutcome, Decoder, DiskLimit, Kind, OriginalOutcome, Originals,
+    RunInputs, RunOptions, RunReport, SIDES, SideResult, State, Validators, output_dir, run,
 };
 use musicindex_fetch_guard::GuardError;
 use rusqlite::Connection;
@@ -64,11 +64,16 @@ impl Originals for Downloads {
     }
 }
 
-struct Decode(Option<DecodeOutcome>);
+/// A decoder that writes two copies. `frames` gives the frame count of the original and of
+/// the two copies, in the order of `SIDES`.
+struct Decode {
+    outcome: Option<DecodeOutcome>,
+    frames: (u32, [u32; 2]),
+}
 
 impl Decoder for Decode {
     fn decode(&self, original: &Path) -> DecodeOutcome {
-        if let Some(outcome) = &self.0 {
+        if let Some(outcome) = &self.outcome {
             return outcome.clone();
         }
         assert!(original.is_file());
@@ -76,7 +81,24 @@ impl Decoder for Decode {
         fs::create_dir(&out).unwrap();
         fs::write(out.join("192.webp"), b"small").unwrap();
         fs::write(out.join("512.webp"), b"large").unwrap();
-        DecodeOutcome::Done(Vec::new())
+        let sides = SIDES
+            .iter()
+            .zip(self.frames.1)
+            .map(|(&side, frames)| SideResult {
+                side,
+                kind: if frames == 1 {
+                    Kind::Still
+                } else {
+                    Kind::Animated
+                },
+                frames,
+                bytes: 5,
+            })
+            .collect();
+        DecodeOutcome::Done {
+            original_frames: self.frames.0,
+            sides,
+        }
     }
 }
 
@@ -109,7 +131,10 @@ impl Fixture {
             options,
             keys: Keys::default(),
             downloads: Downloads::default(),
-            decode: Decode(None),
+            decode: Decode {
+                outcome: None,
+                frames: (1, [1, 1]),
+            },
             _dir: dir,
         }
     }
@@ -626,7 +651,7 @@ fn empty_state_preserves_existing_copies_until_the_first_track_read() {
 #[test]
 fn stopped_decode_records_attempt_and_delays_the_next_download() {
     let mut fixture = Fixture::new();
-    fixture.decode.0 = Some(DecodeOutcome::Stopped("The decoder stopped.".into()));
+    fixture.decode.outcome = Some(DecodeOutcome::Stopped("The decoder stopped.".into()));
     let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
     assert_good(&fixture.run(monday(), index));
     assert_eq!(
@@ -642,7 +667,7 @@ fn stopped_decode_records_attempt_and_delays_the_next_download() {
         fixture.run(monday() + TimeDelta::days(29), index).downloads,
         0
     );
-    fixture.decode.0 = None;
+    fixture.decode.outcome = None;
     assert_eq!(
         fixture.run(monday() + TimeDelta::days(30), index).published,
         1
@@ -706,4 +731,119 @@ fn a_feed_that_comes_back_gets_a_track_read_and_keeps_its_track_cover() {
         assert_eq!(report.removed, 0, "day {day}");
     }
     assert!(fixture.copies(C).join("192.webp").exists());
+}
+
+// The method of ADR 0161 R-COVER-5 item 9. Each run is in one week, at a time with no check
+// time of a key of these tests, so only the copy rules can make a cover due.
+
+const GIF: &str = "https://one.example/art/Cover.GIF?size=large";
+const PNG: &str = "https://one.example/art/cover.png?name=a.gif";
+
+/// Key prefix 100 gives the check time on Friday, and the runs are on Monday.
+fn rule_fixture(urls: &[&'static str]) -> Fixture {
+    let mut fixture = Fixture::new();
+    for (prefix, url) in (100..).zip(urls) {
+        fixture.keys.0.insert(url, prefix);
+    }
+    fixture
+}
+
+fn frame_values(fixture: &Fixture, url: &str) -> [Option<u32>; 4] {
+    fixture
+        .db()
+        .query_row(
+            "SELECT original_frames, frames_192, frames_512, rules FROM covers WHERE url = ?",
+            [url],
+            |row| Ok([0, 1, 2, 3].map(|index| row.get(index).unwrap())),
+        )
+        .unwrap()
+}
+
+#[test]
+fn older_rules_make_an_animated_original_with_a_still_copy_due_with_no_condition() {
+    let mut fixture = rule_fixture(&[A]);
+    fixture.decode.frames = (4, [4, 1]);
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_good(&fixture.run(monday(), index));
+    assert_eq!(
+        frame_values(&fixture, A),
+        [Some(4), Some(4), Some(1), Some(COPY_RULES)]
+    );
+    assert_good(&fixture.run(monday() + TimeDelta::hours(1), index));
+    assert_eq!(fixture.downloads.calls.len(), 1);
+
+    fixture
+        .db()
+        .execute("UPDATE covers SET rules = ?", [COPY_RULES - 1])
+        .unwrap();
+    fixture.decode.frames = (4, [4, 2]);
+    let report = fixture.run(monday() + TimeDelta::hours(2), index);
+    assert_good(&report);
+    assert_eq!(report.published, 1);
+    // The stored validators are not in the request.
+    assert_eq!(fixture.downloads.calls[1], (A.into(), None));
+    assert_eq!(
+        frame_values(&fixture, A),
+        [Some(4), Some(4), Some(2), Some(COPY_RULES)]
+    );
+    assert_good(&fixture.run(monday() + TimeDelta::hours(3), index));
+    assert_eq!(fixture.downloads.calls.len(), 2);
+}
+
+#[test]
+fn older_rules_do_not_make_two_animated_copies_or_a_still_original_due() {
+    let mut fixture = rule_fixture(&[A, B]);
+    let index = |url: &Url| {
+        list(
+            url,
+            vec![feed("one", 2, 0, Some(A)), feed("two", 1, 0, Some(B))],
+        )
+    };
+    assert_good(&fixture.run(monday(), index));
+    assert_eq!(fixture.downloads.calls.len(), 2);
+    let db = fixture.db();
+    db.execute("UPDATE covers SET rules = ?", [COPY_RULES - 1])
+        .unwrap();
+    db.execute(
+        "UPDATE covers SET original_frames = 9, frames_192 = 9, frames_512 = 5 WHERE url = ?",
+        [A],
+    )
+    .unwrap();
+    assert_eq!(frame_values(&fixture, B)[..3], [Some(1); 3]);
+    assert_good(&fixture.run(monday() + TimeDelta::hours(1), index));
+    assert_eq!(fixture.downloads.calls.len(), 2);
+}
+
+#[test]
+fn row_with_no_frame_values_is_due_one_time_only_for_a_gif_path() {
+    let mut fixture = rule_fixture(&[GIF, PNG]);
+    let index = |url: &Url| {
+        list(
+            url,
+            vec![feed("one", 2, 0, Some(GIF)), feed("two", 1, 0, Some(PNG))],
+        )
+    };
+    assert_good(&fixture.run(monday(), index));
+    assert_eq!(fixture.downloads.calls.len(), 2);
+    // These are the values of a row from before schema version 2.
+    fixture
+        .db()
+        .execute(
+            "UPDATE covers SET original_frames = NULL, frames_192 = NULL, frames_512 = NULL, \
+             rules = NULL",
+            [],
+        )
+        .unwrap();
+
+    assert_good(&fixture.run(monday() + TimeDelta::hours(1), index));
+    assert_eq!(fixture.downloads.calls.len(), 3);
+    assert_eq!(fixture.downloads.calls[2], (GIF.into(), None));
+    // The GIF has one frame. The row has its values now, so the cover is not due again.
+    assert_eq!(
+        frame_values(&fixture, GIF),
+        [Some(1), Some(1), Some(1), Some(COPY_RULES)]
+    );
+    assert_eq!(frame_values(&fixture, PNG), [None; 4]);
+    assert_good(&fixture.run(monday() + TimeDelta::hours(2), index));
+    assert_eq!(fixture.downloads.calls.len(), 3);
 }
