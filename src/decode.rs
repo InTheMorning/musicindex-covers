@@ -1,0 +1,527 @@
+//! The decode of one original into its two copies (ADR 0137 R-COVER-2 and R-COVER-6).
+//!
+//! The functions here run inside the decode process. They keep at most one decoded
+//! frame in memory at a time.
+
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::Arc;
+
+use image::codecs::gif::GifDecoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::imageops::{self, FilterType};
+use image::metadata::{LoopCount, Orientation};
+use image::{
+    AnimationDecoder, DynamicImage, Frames, GenericImageView, ImageBuffer, ImageDecoder,
+    ImageError, ImageFormat, ImageReader, Limits, Pixel, RgbaImage,
+};
+use moxcms::{ColorProfile, Layout, Transform8BitExecutor, TransformOptions};
+use serde::{Deserialize, Serialize};
+use zenwebp::mux::{AnimationConfig, AnimationEncoder};
+use zenwebp::{EncodeRequest, EncoderConfig, LossyConfig, PixelLayout};
+
+/// The sides of the two copies, in pixels (R-COVER-1 item 4).
+pub const SIDES: [u32; 2] = [192, 512];
+
+/// The most frames of an animated copy (R-COVER-2 item 4).
+const MAX_FRAMES: u32 = 150;
+
+/// The quality and the method of the encoder (R-COVER-2 items 2 and 8).
+const QUALITY: f32 = 80.0;
+const METHOD: u8 = 4;
+
+/// The size limit of an animated copy for a side (R-COVER-2 item 4).
+fn byte_limit(side: u32) -> usize {
+    if side <= 192 {
+        512 * 1024
+    } else {
+        2 * 1024 * 1024
+    }
+}
+
+/// The kind of a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Still,
+    Animated,
+}
+
+/// The result for one side, as the decode command writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideResult {
+    pub side: u32,
+    pub kind: Kind,
+    pub frames: u32,
+    pub bytes: u64,
+}
+
+/// One finished copy: its result line and its file content.
+#[derive(Debug)]
+pub struct SideCopy {
+    pub result: SideResult,
+    pub bytes: Vec<u8>,
+}
+
+/// The limits of one decode.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeOptions {
+    pub max_pixels: u64,
+    pub max_address_space: u64,
+}
+
+/// Why a decode gave no copy.
+#[derive(Debug)]
+pub enum DecodeError {
+    /// The original goes over a limit, has an unknown format or has bad data.
+    Refused(String),
+    /// A fault that is not a property of the original, for example a read error.
+    Failed(String),
+}
+
+fn refuse(error: &ImageError) -> DecodeError {
+    DecodeError::Refused(format!("bad data: {error}"))
+}
+
+/// The orientation and the color change that apply to each small square (R-COVER-2 item 7).
+struct Finish {
+    orientation: Orientation,
+    transform: Option<Arc<Transform8BitExecutor>>,
+}
+
+impl Finish {
+    fn new(orientation: Option<Orientation>, icc: Option<Vec<u8>>) -> Self {
+        // A profile that moxcms cannot read or convert leaves the pixels as they are.
+        let transform = icc
+            .and_then(|bytes| ColorProfile::new_from_slice(&bytes).ok())
+            .and_then(|profile| {
+                profile
+                    .create_transform_8bit(
+                        Layout::Rgba,
+                        &ColorProfile::new_srgb(),
+                        Layout::Rgba,
+                        TransformOptions::default(),
+                    )
+                    .ok()
+            });
+        Self {
+            orientation: orientation.unwrap_or(Orientation::NoTransforms),
+            transform,
+        }
+    }
+}
+
+/// A small square of one side.
+struct Square {
+    image: RgbaImage,
+    opaque: bool,
+}
+
+/// Makes the centered square of a typed buffer, resized when it is larger than `target`.
+fn crop_resize<P>(
+    buffer: &ImageBuffer<P, Vec<u8>>,
+    x: u32,
+    y: u32,
+    square: u32,
+    target: u32,
+) -> ImageBuffer<P, Vec<u8>>
+where
+    P: Pixel<Subpixel = u8> + 'static,
+{
+    let view = imageops::crop_imm(buffer, x, y, square, square);
+    if square == target {
+        view.to_image()
+    } else {
+        imageops::resize(&*view, target, target, FilterType::Lanczos3)
+    }
+}
+
+/// Makes the centered square for one side, with no copy of the whole original.
+fn centered_square(image: &DynamicImage, side: u32) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let square = width.min(height);
+    let (x, y) = ((width - square) / 2, (height - square) / 2);
+    let target = square.min(side);
+    match image {
+        DynamicImage::ImageRgba8(buffer) => crop_resize(buffer, x, y, square, target),
+        DynamicImage::ImageRgb8(buffer) => {
+            DynamicImage::ImageRgb8(crop_resize(buffer, x, y, square, target)).into_rgba8()
+        }
+        other => {
+            let view = imageops::crop_imm(other, x, y, square, square);
+            if square == target {
+                view.to_image()
+            } else {
+                imageops::resize(&*view, target, target, FilterType::Lanczos3)
+            }
+        }
+    }
+}
+
+/// Makes the small square for one side: crop, resize, rotation, color change.
+fn make_square(image: &DynamicImage, side: u32, finish: &Finish) -> Square {
+    let mut small = DynamicImage::ImageRgba8(centered_square(image, side));
+    small.apply_orientation(finish.orientation);
+    let mut rgba = small.into_rgba8();
+    if let Some(transform) = &finish.transform {
+        let mut converted = vec![0u8; rgba.as_raw().len()];
+        if transform.transform(rgba.as_raw(), &mut converted).is_ok() {
+            let (width, height) = rgba.dimensions();
+            if let Some(buffer) = RgbaImage::from_raw(width, height, converted) {
+                rgba = buffer;
+            }
+        }
+    }
+    let opaque = rgba.pixels().all(|pixel| pixel[3] == 255);
+    Square {
+        image: rgba,
+        opaque,
+    }
+}
+
+fn lossy_config() -> LossyConfig {
+    LossyConfig::new().with_quality(QUALITY).with_method(METHOD)
+}
+
+/// Encodes a still copy, with no metadata.
+fn encode_still(square: &Square) -> Result<Vec<u8>, DecodeError> {
+    let (width, height) = square.image.dimensions();
+    let config = lossy_config();
+    let result = if square.opaque {
+        let rgb: Vec<u8> = square
+            .image
+            .pixels()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+            .collect();
+        EncodeRequest::lossy(&config, &rgb, PixelLayout::Rgb8, width, height).encode()
+    } else {
+        EncodeRequest::lossy(
+            &config,
+            square.image.as_raw(),
+            PixelLayout::Rgba8,
+            width,
+            height,
+        )
+        .encode()
+    };
+    result.map_err(|error| DecodeError::Failed(format!("cannot encode a still copy: {error}")))
+}
+
+fn still_copy(square: &Square, side: u32) -> Result<SideCopy, DecodeError> {
+    let bytes = encode_still(square)?;
+    Ok(SideCopy {
+        result: SideResult {
+            side,
+            kind: Kind::Still,
+            frames: 1,
+            bytes: bytes.len() as u64,
+        },
+        bytes,
+    })
+}
+
+fn check_pixels(width: u32, height: u32, options: &DecodeOptions) -> Result<(), DecodeError> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 {
+        return Err(DecodeError::Refused(
+            "the original has no pixels".to_owned(),
+        ));
+    }
+    if pixels > options.max_pixels {
+        return Err(DecodeError::Refused(format!(
+            "the original has {pixels} pixels, the limit is {}",
+            options.max_pixels
+        )));
+    }
+    Ok(())
+}
+
+fn limits(options: &DecodeOptions) -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(options.max_address_space / 2);
+    limits
+}
+
+fn open(path: &Path) -> Result<BufReader<File>, DecodeError> {
+    File::open(path)
+        .map(BufReader::new)
+        .map_err(|error| DecodeError::Failed(format!("cannot open {}: {error}", path.display())))
+}
+
+fn detect_format(path: &Path) -> Result<ImageFormat, DecodeError> {
+    let reader = ImageReader::new(open(path)?)
+        .with_guessed_format()
+        .map_err(|error| DecodeError::Failed(format!("cannot read {}: {error}", path.display())))?;
+    match reader.format() {
+        Some(
+            format @ (ImageFormat::Gif | ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
+        ) => Ok(format),
+        Some(other) => Err(DecodeError::Refused(format!(
+            "the format {other:?} is not supported"
+        ))),
+        None => Err(DecodeError::Refused("the format is not known".to_owned())),
+    }
+}
+
+/// An animated original that is open for reading.
+struct Anim {
+    frames: Frames<'static>,
+    loop_count: LoopCount,
+    finish: Finish,
+}
+
+/// Opens the frames of a GIF, an animated PNG or an animated WebP.
+/// Gives `None` when the file has only one image.
+fn open_anim(
+    path: &Path,
+    format: ImageFormat,
+    options: &DecodeOptions,
+) -> Result<Option<Anim>, DecodeError> {
+    let reader = open(path)?;
+    let limits = limits(options);
+    match format {
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(reader).map_err(|e| refuse(&e))?;
+            let (width, height) = decoder.dimensions();
+            check_pixels(width, height, options)?;
+            decoder.set_limits(limits).map_err(|e| refuse(&e))?;
+            let loop_count = decoder.loop_count();
+            Ok(Some(Anim {
+                frames: decoder.into_frames(),
+                loop_count,
+                finish: Finish::new(None, None),
+            }))
+        }
+        ImageFormat::Png => {
+            let mut decoder = PngDecoder::with_limits(reader, limits).map_err(|e| refuse(&e))?;
+            let (width, height) = decoder.dimensions();
+            check_pixels(width, height, options)?;
+            if !decoder.is_apng().map_err(|e| refuse(&e))? {
+                return Ok(None);
+            }
+            let finish = Finish::new(
+                decoder.orientation().ok(),
+                decoder.icc_profile().ok().flatten(),
+            );
+            let apng = decoder.apng().map_err(|e| refuse(&e))?;
+            let loop_count = apng.loop_count();
+            Ok(Some(Anim {
+                frames: apng.into_frames(),
+                loop_count,
+                finish,
+            }))
+        }
+        ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(reader).map_err(|e| refuse(&e))?;
+            let (width, height) = decoder.dimensions();
+            check_pixels(width, height, options)?;
+            if !decoder.has_animation() {
+                return Ok(None);
+            }
+            decoder.set_limits(limits).map_err(|e| refuse(&e))?;
+            let finish = Finish::new(
+                decoder.orientation().ok(),
+                decoder.icc_profile().ok().flatten(),
+            );
+            let loop_count = decoder.loop_count();
+            Ok(Some(Anim {
+                frames: decoder.into_frames(),
+                loop_count,
+                finish,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn zen_loop_count(count: LoopCount) -> zenwebp::decoder::LoopCount {
+    match count {
+        LoopCount::Infinite => zenwebp::decoder::LoopCount::Forever,
+        LoopCount::Finite(times) => {
+            let clamped = u16::try_from(times.get()).unwrap_or(u16::MAX);
+            std::num::NonZeroU16::new(clamped).map_or(
+                zenwebp::decoder::LoopCount::Forever,
+                zenwebp::decoder::LoopCount::Times,
+            )
+        }
+    }
+}
+
+/// The time of a frame in milliseconds, rounded to the nearest.
+fn delay_ms(frame: &image::Frame) -> u64 {
+    let (numerator, denominator) = frame.delay().numer_denom_ms();
+    let denominator = u64::from(denominator.max(1));
+    (u64::from(numerator) + denominator / 2) / denominator
+}
+
+/// The state of one side while the frames arrive.
+struct SideState {
+    side: u32,
+    encoder: Option<AnimationEncoder>,
+    first: Option<Square>,
+}
+
+/// Reads the frames, keeps every `step`-th frame and encodes the kept frames for each side.
+fn encode_pass(
+    anim: Anim,
+    step: u32,
+    options: &DecodeOptions,
+) -> Result<Vec<SideCopy>, DecodeError> {
+    let Anim {
+        frames,
+        loop_count,
+        finish,
+    } = anim;
+    let frame_config = EncoderConfig::Lossy(lossy_config());
+    let animation_config = AnimationConfig {
+        loop_count: zen_loop_count(loop_count),
+        ..AnimationConfig::default()
+    };
+    let mut sides: Vec<SideState> = SIDES
+        .iter()
+        .map(|&side| SideState {
+            side,
+            encoder: None,
+            first: None,
+        })
+        .collect();
+    // The timeline of the original, in milliseconds. A kept frame lasts until the next kept frame.
+    let mut time: u64 = 0;
+    let mut last_kept_time: u64 = 0;
+    let mut kept: u32 = 0;
+    for (index, item) in (0_u32..).zip(frames) {
+        let frame = item.map_err(|e| refuse(&e))?;
+        let (width, height) = frame.buffer().dimensions();
+        check_pixels(width, height, options)?;
+        let delay = delay_ms(&frame);
+        if index.is_multiple_of(step) {
+            let image = DynamicImage::ImageRgba8(frame.into_buffer());
+            let timestamp = u32::try_from(time).unwrap_or(u32::MAX);
+            for state in &mut sides {
+                let square = make_square(&image, state.side, &finish);
+                let (w, h) = square.image.dimensions();
+                if state.encoder.is_none() {
+                    state.encoder = Some(
+                        AnimationEncoder::new(w, h, animation_config.clone())
+                            .map_err(|e| DecodeError::Failed(format!("animation encoder: {e}")))?,
+                    );
+                }
+                if let Some(encoder) = state.encoder.as_mut() {
+                    encoder
+                        .add_frame(
+                            square.image.as_raw(),
+                            PixelLayout::Rgba8,
+                            timestamp,
+                            &frame_config,
+                        )
+                        .map_err(|e| DecodeError::Failed(format!("cannot encode a frame: {e}")))?;
+                }
+                if state.first.is_none() {
+                    state.first = Some(square);
+                }
+            }
+            last_kept_time = time;
+            kept += 1;
+        }
+        time += delay;
+    }
+    if kept == 0 {
+        return Err(DecodeError::Refused(
+            "the original has no frames".to_owned(),
+        ));
+    }
+    let last_duration = u32::try_from(time - last_kept_time).unwrap_or(u32::MAX);
+    let mut copies = Vec::new();
+    for state in sides {
+        let Some(first) = state.first else {
+            return Err(DecodeError::Failed("no first frame".to_owned()));
+        };
+        // One frame in all is a still original (R-COVER-2 item 3).
+        if kept == 1 {
+            copies.push(still_copy(&first, state.side)?);
+            continue;
+        }
+        let Some(encoder) = state.encoder else {
+            return Err(DecodeError::Failed("no encoder".to_owned()));
+        };
+        let bytes = encoder
+            .finalize(last_duration)
+            .map_err(|e| DecodeError::Failed(format!("cannot finish the animation: {e}")))?;
+        // A copy over its limit becomes a still copy of the first frame (R-COVER-2 item 6).
+        if bytes.len() > byte_limit(state.side) {
+            copies.push(still_copy(&first, state.side)?);
+        } else {
+            copies.push(SideCopy {
+                result: SideResult {
+                    side: state.side,
+                    kind: Kind::Animated,
+                    frames: kept,
+                    bytes: bytes.len() as u64,
+                },
+                bytes,
+            });
+        }
+    }
+    Ok(copies)
+}
+
+/// The first pass of an animated original: it decodes the frames and counts them, with no encode.
+fn count_frames(anim: Anim, options: &DecodeOptions) -> Result<u32, DecodeError> {
+    let mut count: u32 = 0;
+    for item in anim.frames {
+        let frame = item.map_err(|e| refuse(&e))?;
+        let (width, height) = frame.buffer().dimensions();
+        check_pixels(width, height, options)?;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+fn animated(
+    path: &Path,
+    format: ImageFormat,
+    first: Anim,
+    options: &DecodeOptions,
+) -> Result<Vec<SideCopy>, DecodeError> {
+    // The count pass decodes only. An encode is much slower than a decode, so the frames
+    // that the copy does not keep are never encoded (R-COVER-6 item 3).
+    let count = count_frames(first, options)?;
+    let step = count.div_ceil(MAX_FRAMES).max(1);
+    let again = open_anim(path, format, options)?
+        .ok_or_else(|| DecodeError::Failed("the original changed during the decode".to_owned()))?;
+    encode_pass(again, step, options)
+}
+
+fn still(
+    path: &Path,
+    format: ImageFormat,
+    options: &DecodeOptions,
+) -> Result<Vec<SideCopy>, DecodeError> {
+    let mut reader = ImageReader::with_format(open(path)?, format);
+    reader.limits(limits(options));
+    let mut decoder = reader.into_decoder().map_err(|e| refuse(&e))?;
+    let (width, height) = decoder.dimensions();
+    check_pixels(width, height, options)?;
+    let finish = Finish::new(
+        decoder.orientation().ok(),
+        decoder.icc_profile().ok().flatten(),
+    );
+    let image = DynamicImage::from_decoder(decoder).map_err(|e| refuse(&e))?;
+    SIDES
+        .iter()
+        .map(|&side| still_copy(&make_square(&image, side, &finish), side))
+        .collect()
+}
+
+/// Makes the two copies of one original, in the order of `SIDES`.
+///
+/// The pixel check reads only the headers, before the decode (R-COVER-6 item 2).
+pub fn decode_file(path: &Path, options: &DecodeOptions) -> Result<Vec<SideCopy>, DecodeError> {
+    let format = detect_format(path)?;
+    if let Some(anim) = open_anim(path, format, options)? {
+        return animated(path, format, anim, options);
+    }
+    still(path, format, options)
+}

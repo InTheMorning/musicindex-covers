@@ -1,0 +1,552 @@
+//! Tests of the decode command (ADR 0137 R-COVER-2 and R-COVER-6).
+//!
+//! Each test makes its original in code, runs the decode process of the real binary
+//! and decodes the copies again.
+
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use image::codecs::gif::{GifEncoder, Repeat};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{Delay, Frame, ImageEncoder, Rgba, RgbaImage};
+use moxcms::{ColorProfile, Layout, TransformOptions};
+use musicindex_covers::{
+    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DecodeOutcome, Kind, SideResult, output_dir,
+    run_decode_with_exe,
+};
+use zenwebp::mux::{AnimationConfig, AnimationDecoder, AnimationEncoder};
+use zenwebp::{EncoderConfig, PixelLayout};
+
+const EXE: &str = env!("CARGO_BIN_EXE_musicindex-covers");
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A folder under `target/` that the test removes at its end.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        let dir = root.join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("make the test folder");
+        Self(dir)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).expect("write the original");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(path: &Path, address_space: u64, pixels: u64, limit: Duration) -> DecodeOutcome {
+    run_decode_with_exe(Path::new(EXE), path, address_space, pixels, limit, None)
+}
+
+/// Runs the decode and gives the two results and the two files.
+fn decode(path: &Path) -> (Vec<SideResult>, [Vec<u8>; 2]) {
+    match run(path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT) {
+        DecodeOutcome::Done(sides) => {
+            let out = output_dir(path);
+            let a = fs::read(out.join("192.webp")).expect("copy 192");
+            let b = fs::read(out.join("512.webp")).expect("copy 512");
+            (sides, [a, b])
+        }
+        other => panic!("the decode gave {other:?}"),
+    }
+}
+
+fn still_pixels(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
+    zenwebp::oneshot::decode_rgba(bytes).expect("decode the copy")
+}
+
+fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * width + x) * 4) as usize;
+    [pixels[i], pixels[i + 1], pixels[i + 2]]
+}
+
+fn near(actual: [u8; 3], expected: [u8; 3], tolerance: i32) -> bool {
+    actual
+        .iter()
+        .zip(expected)
+        .all(|(a, e)| (i32::from(*a) - i32::from(e)).abs() <= tolerance)
+}
+
+/// An image with a red left half and a blue right half.
+fn red_blue(width: u32, height: u32) -> RgbaImage {
+    RgbaImage::from_fn(width, height, |x, _| {
+        if x < width / 2 {
+            Rgba([220, 20, 20, 255])
+        } else {
+            Rgba([20, 20, 220, 255])
+        }
+    })
+}
+
+fn png_bytes(image: &RgbaImage, icc: Option<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = PngEncoder::new(&mut out);
+    if let Some(icc) = icc {
+        encoder.set_icc_profile(icc).expect("set the profile");
+    }
+    encoder
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode the PNG");
+    out
+}
+
+/// A JPEG with an EXIF segment that holds only the orientation.
+fn jpeg_with_orientation(image: &RgbaImage, orientation: u8) -> Vec<u8> {
+    let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode the JPEG");
+    let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec();
+    exif.extend_from_slice(&[
+        0,
+        1,
+        0x01,
+        0x12,
+        0,
+        3,
+        0,
+        0,
+        0,
+        1,
+        0,
+        orientation,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let length = u16::try_from(exif.len() + 2).expect("short segment");
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&[0xff, 0xe1]);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(&exif);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// A frame with a moving block of noise on a gradient. Small enough to make a small copy.
+fn moving_frame(size: u32, index: u32) -> RgbaImage {
+    let mut seed = index.wrapping_mul(2_654_435_761).wrapping_add(12345);
+    let block = size / 4;
+    let bx = (index * 3) % (size - block);
+    let by = (index * 5) % (size - block);
+    RgbaImage::from_fn(size, size, |x, y| {
+        if x >= bx && x < bx + block && y >= by && y < by + block {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 24) as u8;
+            Rgba([v, 255 - v, 128, 255])
+        } else {
+            Rgba([(x * 255 / size) as u8, (y * 255 / size) as u8, 90, 255])
+        }
+    })
+}
+
+/// A frame time that differs from frame to frame, a multiple of 10 ms.
+fn delay_of(index: u32) -> u32 {
+    10 * (1 + index % 7)
+}
+
+fn gif_bytes(frames: &[(RgbaImage, u32)], repeat: Repeat) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new_with_speed(&mut out, 30);
+        encoder.set_repeat(repeat).expect("set the repeat");
+        for (image, ms) in frames {
+            let frame = Frame::from_parts(image.clone(), 0, 0, Delay::from_numer_denom_ms(*ms, 1));
+            encoder.encode_frame(frame).expect("encode a GIF frame");
+        }
+    }
+    out
+}
+
+fn apng_bytes(frames: &[(RgbaImage, u32)], plays: u32) -> Vec<u8> {
+    let (width, height) = frames[0].0.dimensions();
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(Cursor::new(&mut out), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .set_animated(u32::try_from(frames.len()).expect("frame count"), plays)
+            .expect("set the animation");
+        let mut writer = encoder.write_header().expect("write the header");
+        for (image, ms) in frames {
+            writer
+                .set_frame_delay(u16::try_from(*ms).expect("short time"), 1000)
+                .expect("set the frame time");
+            writer
+                .write_image_data(image.as_raw())
+                .expect("write a frame");
+        }
+        writer.finish().expect("finish the PNG");
+    }
+    out
+}
+
+fn webp_bytes(frames: &[(RgbaImage, u32)], loops: zenwebp::decoder::LoopCount) -> Vec<u8> {
+    let (width, height) = frames[0].0.dimensions();
+    let config = AnimationConfig {
+        loop_count: loops,
+        ..AnimationConfig::default()
+    };
+    let mut encoder = AnimationEncoder::new(width, height, config).expect("make the encoder");
+    let frame_config = EncoderConfig::new_lossless();
+    let mut time = 0;
+    for (image, ms) in frames {
+        encoder
+            .add_frame(image.as_raw(), PixelLayout::Rgba8, time, &frame_config)
+            .expect("add a frame");
+        time += ms;
+    }
+    let last = frames.last().map_or(0, |f| f.1);
+    encoder.finalize(last).expect("finish the WebP")
+}
+
+/// The frame times and the loop count of an animated copy.
+fn animation_of(bytes: &[u8]) -> (Vec<u32>, zenwebp::decoder::LoopCount, u32) {
+    let mut decoder = AnimationDecoder::new(bytes).expect("open the animated copy");
+    let info = decoder.info();
+    let mut times = Vec::new();
+    while let Some(frame) = decoder.next_frame().expect("decode a frame") {
+        times.push(frame.duration_ms);
+    }
+    (times, info.loop_count, info.canvas_width)
+}
+
+fn small_frames(count: u32, size: u32) -> Vec<(RgbaImage, u32)> {
+    (0..count)
+        .map(|i| (moving_frame(size, i), delay_of(i)))
+        .collect()
+}
+
+// Item 9: still originals
+
+#[test]
+fn wide_original_gives_centered_squares() {
+    let dir = TempDir::new("wide");
+    // The original is 400 x 200. The square is the middle 200 x 200.
+    let path = dir.file("wide.png", &png_bytes(&red_blue(400, 200), None));
+    let (sides, files) = decode(&path);
+    assert_eq!(sides.len(), 2);
+    assert!(sides.iter().all(|s| s.kind == Kind::Still && s.frames == 1));
+    let (px, w, h) = still_pixels(&files[0]);
+    assert_eq!((w, h), (192, 192));
+    // The middle of the original is the border of red and blue, so each half is half of the square.
+    assert!(near(pixel(&px, w, 10, 96), [220, 20, 20], 40));
+    assert!(near(pixel(&px, w, 180, 96), [20, 20, 220], 40));
+    let (_, w, h) = still_pixels(&files[1]);
+    assert_eq!(
+        (w, h),
+        (200, 200),
+        "a square smaller than 512 keeps its size"
+    );
+    assert_eq!(sides[0].bytes as usize, files[0].len());
+}
+
+#[test]
+fn small_original_is_not_made_larger() {
+    let dir = TempDir::new("small");
+    let path = dir.file("small.png", &png_bytes(&red_blue(100, 100), None));
+    let (_, files) = decode(&path);
+    for file in &files {
+        let (_, w, h) = still_pixels(file);
+        assert_eq!((w, h), (100, 100));
+    }
+}
+
+#[test]
+fn exif_rotation_is_applied() {
+    let dir = TempDir::new("exif");
+    // Orientation 6: the display turns the stored image 90 degrees clockwise.
+    // The stored left side (red) becomes the top.
+    let path = dir.file("turned.jpg", &jpeg_with_orientation(&red_blue(200, 100), 6));
+    let (_, files) = decode(&path);
+    let (px, w, h) = still_pixels(&files[1]);
+    assert_eq!((w, h), (100, 100));
+    assert!(near(pixel(&px, w, 50, 10), [220, 20, 20], 45), "top is red");
+    assert!(
+        near(pixel(&px, w, 50, 90), [20, 20, 220], 45),
+        "bottom is blue"
+    );
+}
+
+#[test]
+fn color_profile_is_changed_to_srgb() {
+    let dir = TempDir::new("icc");
+    let input = [200u8, 100, 100];
+    let flat = RgbaImage::from_pixel(300, 300, Rgba([input[0], input[1], input[2], 255]));
+    let p3 = ColorProfile::new_display_p3()
+        .encode()
+        .expect("encode the profile");
+    let path = dir.file("p3.png", &png_bytes(&flat, Some(p3)));
+    let (_, files) = decode(&path);
+    let (px, w, _) = still_pixels(&files[0]);
+    let actual = pixel(&px, w, 96, 96);
+    // The expected value comes from the converter itself on one pixel.
+    let transform = ColorProfile::new_display_p3()
+        .create_transform_8bit(
+            Layout::Rgba,
+            &ColorProfile::new_srgb(),
+            Layout::Rgba,
+            TransformOptions::default(),
+        )
+        .expect("make the transform");
+    let mut converted = [0u8; 4];
+    moxcms::TransformExecutor::transform(
+        &*transform,
+        &[input[0], input[1], input[2], 255],
+        &mut converted,
+    )
+    .expect("convert");
+    let expected = [converted[0], converted[1], converted[2]];
+    assert!(
+        near(actual, expected, 8),
+        "actual {actual:?}, expected {expected:?}"
+    );
+    assert!(
+        !near(actual, input, 4),
+        "the color changed from {input:?}, now {actual:?}"
+    );
+}
+
+// Item 10: animated originals
+
+fn check_animated_copy(
+    sides: &[SideResult],
+    files: &[Vec<u8>; 2],
+    times: &[u32],
+    loops: zenwebp::decoder::LoopCount,
+) {
+    for (side, file) in sides.iter().zip(files) {
+        assert_eq!(side.kind, Kind::Animated, "side {}", side.side);
+        let (copy_times, copy_loops, _) = animation_of(file);
+        assert_eq!(copy_times, times);
+        assert_eq!(copy_loops, loops);
+        assert_eq!(side.frames as usize, times.len());
+    }
+}
+
+#[test]
+fn animated_gif_gives_animated_copies() {
+    let dir = TempDir::new("gif");
+    let frames = small_frames(4, 64);
+    let times: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("a.gif", &gif_bytes(&frames, Repeat::Finite(3)));
+    let (sides, files) = decode(&path);
+    let three = zenwebp::decoder::LoopCount::Times(3.try_into().unwrap());
+    check_animated_copy(&sides, &files, &times, three);
+    // The loop count Forever is kept too.
+    let path = dir.file("b.gif", &gif_bytes(&frames, Repeat::Infinite));
+    let (sides, files) = decode(&path);
+    check_animated_copy(&sides, &files, &times, zenwebp::decoder::LoopCount::Forever);
+}
+
+#[test]
+fn animated_png_gives_animated_copies() {
+    let dir = TempDir::new("apng");
+    let frames = small_frames(5, 64);
+    let times: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("a.png", &apng_bytes(&frames, 2));
+    let (sides, files) = decode(&path);
+    let two = zenwebp::decoder::LoopCount::Times(2.try_into().unwrap());
+    check_animated_copy(&sides, &files, &times, two);
+}
+
+#[test]
+fn animated_webp_gives_animated_copies() {
+    let dir = TempDir::new("awebp");
+    let frames = small_frames(6, 64);
+    let times: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let loops = zenwebp::decoder::LoopCount::Times(4.try_into().unwrap());
+    let path = dir.file("a.webp", &webp_bytes(&frames, loops));
+    let (sides, files) = decode(&path);
+    check_animated_copy(&sides, &files, &times, loops);
+}
+
+// Item 11 and 12: the frame limit
+
+/// The time of each kept frame for a step: its own time and the time of the frames up to the next kept frame.
+fn stepped_times(all: &[u32], step: usize) -> Vec<u32> {
+    all.chunks(step).map(|chunk| chunk.iter().sum()).collect()
+}
+
+#[test]
+fn original_of_720_frames_runs_through_the_limits() {
+    let dir = TempDir::new("f720");
+    let frames = small_frames(720, 64);
+    let all: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("long.gif", &gif_bytes(&frames, Repeat::Infinite));
+    let start = Instant::now();
+    // The limits are the defaults of R-COVER-6: 256 MiB and 30 s.
+    let outcome = run_decode_with_exe(
+        Path::new(EXE),
+        &path,
+        DEFAULT_MAX_ADDRESS_SPACE,
+        DEFAULT_MAX_PIXELS,
+        Duration::from_secs(30),
+        None,
+    );
+    eprintln!("720 frames: {:?}", start.elapsed());
+    let DecodeOutcome::Done(sides) = outcome else {
+        panic!("the decode gave {outcome:?}");
+    };
+    let expected = stepped_times(&all, 5);
+    assert_eq!(expected.len(), 144);
+    for side in &sides {
+        assert_eq!(side.kind, Kind::Animated, "side {}", side.side);
+        assert_eq!(side.frames, 144);
+        let bytes = fs::read(output_dir(&path).join(format!("{}.webp", side.side))).unwrap();
+        let (times, _, _) = animation_of(&bytes);
+        assert_eq!(times, expected);
+        assert_eq!(times.iter().sum::<u32>(), all.iter().sum::<u32>());
+    }
+}
+
+#[test]
+fn original_of_151_frames_keeps_every_second_frame() {
+    let dir = TempDir::new("f151");
+    let frames = small_frames(151, 64);
+    let all: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("l.gif", &gif_bytes(&frames, Repeat::Infinite));
+    let (sides, files) = decode(&path);
+    let expected = stepped_times(&all, 2);
+    assert_eq!(expected.len(), 76);
+    check_animated_copy(
+        &sides,
+        &files,
+        &expected,
+        zenwebp::decoder::LoopCount::Forever,
+    );
+}
+
+#[test]
+fn original_of_150_frames_keeps_each_frame() {
+    let dir = TempDir::new("f150");
+    let frames = small_frames(150, 64);
+    let all: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("l.gif", &gif_bytes(&frames, Repeat::Infinite));
+    let (sides, files) = decode(&path);
+    check_animated_copy(&sides, &files, &all, zenwebp::decoder::LoopCount::Forever);
+}
+
+/// A frame of noise on all pixels. Its copy is large.
+fn noise_frame(size: u32, index: u32) -> RgbaImage {
+    let mut seed = index.wrapping_mul(40503).wrapping_add(7);
+    RgbaImage::from_fn(size, size, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let v = seed.to_be_bytes();
+        Rgba([v[0], v[1], v[2], 255])
+    })
+}
+
+#[test]
+fn copy_over_its_limit_is_a_still_copy_of_the_first_frame() {
+    let dir = TempDir::new("big");
+    // 40 frames of noise: each copy is far larger than 512 KiB and 2 MiB.
+    let frames: Vec<(RgbaImage, u32)> = (0..40).map(|i| (noise_frame(520, i), 50)).collect();
+    let path = dir.file("noise.png", &apng_bytes(&frames, 0));
+    let (sides, files) = decode(&path);
+    for (side, file) in sides.iter().zip(&files) {
+        assert_eq!(side.kind, Kind::Still, "side {}", side.side);
+        assert_eq!(side.frames, 1);
+        let (_, w, h) = still_pixels(file);
+        assert_eq!(w, h);
+    }
+}
+
+#[test]
+fn sides_are_separate_when_only_one_copy_is_over_its_limit() {
+    let dir = TempDir::new("sep");
+    // 16 frames: the copy of 192 is under 512 KiB and the copy of 512 is over 2 MiB.
+    let frames: Vec<(RgbaImage, u32)> = (0..16).map(|i| (noise_frame(520, i), 50)).collect();
+    let path = dir.file("noise.png", &apng_bytes(&frames, 0));
+    let (sides, _) = decode(&path);
+    assert_eq!(sides[0].kind, Kind::Animated, "{sides:?}");
+    assert_eq!(sides[1].kind, Kind::Still, "{sides:?}");
+}
+
+// Item 13: the limits
+
+#[test]
+fn too_many_pixels_is_refused() {
+    let dir = TempDir::new("pixels");
+    let path = dir.file("a.png", &png_bytes(&red_blue(200, 100), None));
+    match run(&path, DEFAULT_MAX_ADDRESS_SPACE, 10_000, LIMIT) {
+        DecodeOutcome::Refused(reason) => assert!(reason.contains("pixels"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!output_dir(&path).exists(), "no copy is left");
+}
+
+#[test]
+fn unknown_format_and_bad_data_are_refused() {
+    let dir = TempDir::new("bad");
+    let path = dir.file("a.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+    assert!(matches!(
+        run(&path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT),
+        DecodeOutcome::Refused(_)
+    ));
+    let mut cut = png_bytes(&red_blue(200, 200), None);
+    cut.truncate(cut.len() / 2);
+    let path = dir.file("cut.png", &cut);
+    assert!(matches!(
+        run(&path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT),
+        DecodeOutcome::Refused(_)
+    ));
+}
+
+#[test]
+fn too_little_address_space_is_a_stop() {
+    let dir = TempDir::new("memory");
+    let path = dir.file("large.png", &png_bytes(&red_blue(2000, 2000), None));
+    let outcome = run(&path, 16 * 1024 * 1024, DEFAULT_MAX_PIXELS, LIMIT);
+    assert!(matches!(outcome, DecodeOutcome::Stopped(_)), "{outcome:?}");
+    assert!(!output_dir(&path).exists());
+}
+
+#[test]
+fn a_decode_that_does_not_end_is_a_stop_after_the_time_limit() {
+    let dir = TempDir::new("sleep");
+    let path = dir.file("a.png", &png_bytes(&red_blue(64, 64), None));
+    let start = Instant::now();
+    let outcome = run_decode_with_exe(
+        Path::new(EXE),
+        &path,
+        DEFAULT_MAX_ADDRESS_SPACE,
+        DEFAULT_MAX_PIXELS,
+        Duration::from_millis(300),
+        Some(30),
+    );
+    assert!(
+        matches!(&outcome, DecodeOutcome::Stopped(r) if r.contains("time limit")),
+        "{outcome:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}

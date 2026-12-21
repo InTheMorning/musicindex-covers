@@ -1,0 +1,33 @@
+[package]
+name = "musicindex-covers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "musicindex_covers"
+path = "src/lib.rs"
+
+[[bin]]
+name = "musicindex-covers"
+path = "src/main.rs"
+
+[dependencies]
+zenwebp = "=0.4.6"
+image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
+moxcms = "0.8"
+rlimit = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+png = "0.18"
+
+# The tests run the encoder many times, so the dependencies are built with optimization.
+[profile.dev.package."*"]
+opt-level = 3
