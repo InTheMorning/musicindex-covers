@@ -21,12 +21,21 @@ moxcms = "0.8"
 rlimit = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+fs4 = "1.1"
+musicindex-runner-common = { path = "../runner-common" }
+musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "53416acb3ee524d2e3b7e01309a364ce02e17999" }
+rusqlite = { version = "0.38", features = ["bundled"] }
+sha2 = "0.10"
+url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [dev-dependencies]
 png = "0.18"
+tempfile = "3"
 
 # The tests run the encoder many times, so the dependencies are built with optimization.
 [profile.dev.package."*"]
