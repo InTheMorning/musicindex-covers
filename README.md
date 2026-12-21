@@ -50,7 +50,7 @@ Install `rsync` on your computer and on the VPS. Make sure you can connect to th
 5. Use the deploy script from your computer. Use the version of a published image.
 
    ```sh
-   ./deploy.sh 0.2.0
+   ./deploy.sh 0.2.1
    ```
 
 The script transfers `compose.yaml` to the VPS. Then it pulls the image on the VPS.
