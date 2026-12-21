@@ -195,7 +195,6 @@ pub fn run(
         report: RunReport::default(),
     };
     if let Err(error) = runner.execute(Catalog::new(reader)) {
-        eprintln!("The cover run stopped. {error:#}");
         runner.report.error = Some(error);
     }
     runner.report

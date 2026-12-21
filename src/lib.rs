@@ -5,11 +5,13 @@
 
 mod catalog;
 pub mod decode;
+mod originals;
 pub mod process;
 mod runner;
 mod state;
 
 pub use decode::{DecodeError, DecodeOptions, Kind, SIDES, SideResult, decode_file};
+pub use originals::{GuardedOriginals, LibCoverKeys};
 pub use process::{
     DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DEFAULT_TIME_LIMIT, DecodeOutcome, Report,
     output_dir, run_decode, run_decode_with_exe,

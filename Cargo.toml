@@ -24,18 +24,23 @@ serde_json = "1"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 fs4 = "1.1"
+httpdate = "1"
+musicindex-feed = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee" }
 musicindex-runner-common = { path = "../runner-common" }
-musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "53416acb3ee524d2e3b7e01309a364ce02e17999" }
+musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sha2 = "0.10"
+tokio = { version = "1", features = ["rt"] }
 url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [dev-dependencies]
+musicindex-fetch-guard = { git = "https://github.com/InTheMorning/musicindex-lib", rev = "1e3209f89bdb8d770eaca0e1d54dca2177c312ee", features = ["test-support"] }
 png = "0.18"
 tempfile = "3"
+wiremock = "0.6"
 
 # The tests run the encoder many times, so the dependencies are built with optimization.
 [profile.dev.package."*"]
