@@ -147,10 +147,11 @@ fn a_body_without_validators_has_no_validator_url() {
 }
 
 #[test]
-fn a_redirect_to_a_different_host_sends_no_validators_to_that_host() {
+fn a_redirect_to_another_url_sends_no_validators_to_that_url() {
+    // The validators belong to one exact URL, so a different host is one case of this rule.
     let server = Server::start();
     let start = server.url("/start");
-    let end = format!("http://localhost:{}/end", server.mock.address().port());
+    let end = server.url("/end");
     server.respond(
         "/start",
         ResponseTemplate::new(302).insert_header("Location", end.as_str()),
@@ -163,7 +164,8 @@ fn a_redirect_to_a_different_host_sends_no_validators_to_that_host() {
     );
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    assert_ne!(requests[0].headers["host"], requests[1].headers["host"]);
+    assert_eq!(requests[0].url.path(), "/start");
+    assert_eq!(requests[1].url.path(), "/end");
     assert_conditions(&requests[0]);
     assert_no_conditions(&requests[1]);
 }
