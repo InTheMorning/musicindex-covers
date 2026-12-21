@@ -10,11 +10,14 @@ pub mod process;
 mod runner;
 mod state;
 
-pub use decode::{DecodeError, DecodeOptions, Kind, SIDES, SideResult, decode_file};
+pub use decode::{
+    DEFAULT_BYTE_LIMITS, DecodeError, DecodeOptions, Kind, SIDES, SideResult, decode_file,
+};
 pub use originals::{GuardedOriginals, LibCoverKeys, cover_user_agent};
 pub use process::{
-    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DEFAULT_TIME_LIMIT, DecodeOutcome, Report,
-    output_dir, run_decode, run_decode_with_exe,
+    DEFAULT_ANIMATED_TIME_LIMIT, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS,
+    DEFAULT_STILL_TIME_LIMIT, DecodeLimits, DecodeOutcome, Report, output_dir, run_decode,
+    run_decode_with_exe,
 };
 
 pub use runner::{

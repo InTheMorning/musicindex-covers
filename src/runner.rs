@@ -14,7 +14,7 @@ use musicindex_runner_common::{files::write_atomic, index::IndexReader, settings
 use url::Url;
 
 use crate::{
-    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DEFAULT_TIME_LIMIT, DecodeOutcome, State,
+    DecodeLimits, DecodeOutcome, State,
     catalog::{self, Catalog, Feed, Group},
     output_dir, run_decode,
     state::{Cover, TrackState, host, valid_key},
@@ -84,12 +84,7 @@ pub struct ProcessDecoder;
 
 impl Decoder for ProcessDecoder {
     fn decode(&self, original: &Path) -> DecodeOutcome {
-        run_decode(
-            original,
-            DEFAULT_MAX_ADDRESS_SPACE,
-            DEFAULT_MAX_PIXELS,
-            DEFAULT_TIME_LIMIT,
-        )
+        run_decode(original, &DecodeLimits::default())
     }
 }
 

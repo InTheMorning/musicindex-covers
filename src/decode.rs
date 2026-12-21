@@ -32,14 +32,11 @@ const MAX_FRAMES: u32 = 150;
 const QUALITY: f32 = 80.0;
 const METHOD: u8 = 4;
 
-/// The size limit of an animated copy for a side (R-COVER-2 item 4).
-fn byte_limit(side: u32) -> usize {
-    if side <= 192 {
-        512 * 1024
-    } else {
-        2 * 1024 * 1024
-    }
-}
+/// The most times that the frame step doubles before a still copy (R-COVER-2 item 6).
+const MAX_STEP_DOUBLES: u32 = 2;
+
+/// The default size limits of an animated copy, in the order of `SIDES` (R-COVER-2 item 4).
+pub const DEFAULT_BYTE_LIMITS: [u64; 2] = [1024 * 1024, 4 * 1024 * 1024];
 
 /// The kind of a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +67,8 @@ pub struct SideCopy {
 pub struct DecodeOptions {
     pub max_pixels: u64,
     pub max_address_space: u64,
+    /// The size limits of an animated copy, in the order of `SIDES`.
+    pub byte_limits: [u64; 2],
 }
 
 /// Why a decode gave no copy.
@@ -363,12 +362,25 @@ struct SideState {
     first: Option<Square>,
 }
 
-/// Reads the frames, keeps every `step`-th frame and encodes the kept frames for each side.
+/// The result of one encode pass for one side.
+struct PassSide {
+    side: u32,
+    /// The square of the first frame, for a still copy.
+    first: Square,
+    /// The count of the frames that the pass kept.
+    kept: u32,
+    /// The animated file. `None` when the pass kept only one frame.
+    animation: Option<Vec<u8>>,
+}
+
+/// Reads the frames, keeps every `step`-th frame and encodes the kept frames for each side
+/// of `targets`.
 fn encode_pass(
     anim: Anim,
     step: u32,
+    targets: &[u32],
     options: &DecodeOptions,
-) -> Result<Vec<SideCopy>, DecodeError> {
+) -> Result<Vec<PassSide>, DecodeError> {
     let Anim {
         frames,
         loop_count,
@@ -379,7 +391,7 @@ fn encode_pass(
         loop_count: zen_loop_count(loop_count),
         ..AnimationConfig::default()
     };
-    let mut sides: Vec<SideState> = SIDES
+    let mut sides: Vec<SideState> = targets
         .iter()
         .map(|&side| SideState {
             side,
@@ -433,38 +445,31 @@ fn encode_pass(
         ));
     }
     let last_duration = u32::try_from(time - last_kept_time).unwrap_or(u32::MAX);
-    let mut copies = Vec::new();
+    let mut results = Vec::new();
     for state in sides {
         let Some(first) = state.first else {
             return Err(DecodeError::Failed("no first frame".to_owned()));
         };
-        // One frame in all is a still original (R-COVER-2 item 3).
-        if kept == 1 {
-            copies.push(still_copy(&first, state.side)?);
-            continue;
-        }
-        let Some(encoder) = state.encoder else {
-            return Err(DecodeError::Failed("no encoder".to_owned()));
-        };
-        let bytes = encoder
-            .finalize(last_duration)
-            .map_err(|e| DecodeError::Failed(format!("cannot finish the animation: {e}")))?;
-        // A copy over its limit becomes a still copy of the first frame (R-COVER-2 item 6).
-        if bytes.len() > byte_limit(state.side) {
-            copies.push(still_copy(&first, state.side)?);
-        } else {
-            copies.push(SideCopy {
-                result: SideResult {
-                    side: state.side,
-                    kind: Kind::Animated,
-                    frames: kept,
-                    bytes: bytes.len() as u64,
-                },
-                bytes,
-            });
-        }
+        // One kept frame gives no animation (R-COVER-2 item 3).
+        let animation =
+            if kept == 1 {
+                None
+            } else {
+                let Some(encoder) = state.encoder else {
+                    return Err(DecodeError::Failed("no encoder".to_owned()));
+                };
+                Some(encoder.finalize(last_duration).map_err(|e| {
+                    DecodeError::Failed(format!("cannot finish the animation: {e}"))
+                })?)
+            };
+        results.push(PassSide {
+            side: state.side,
+            first,
+            kept,
+            animation,
+        });
     }
-    Ok(copies)
+    Ok(results)
 }
 
 /// The first pass of an animated original: it decodes the frames and counts them, with no encode.
@@ -479,6 +484,15 @@ fn count_frames(anim: Anim, options: &DecodeOptions) -> Result<u32, DecodeError>
     Ok(count)
 }
 
+/// The size limit of an animated copy for a side.
+fn byte_limit(side: u32, options: &DecodeOptions) -> u64 {
+    SIDES
+        .iter()
+        .zip(options.byte_limits)
+        .find_map(|(&known, limit)| (known == side).then_some(limit))
+        .unwrap_or(0)
+}
+
 fn animated(
     path: &Path,
     format: ImageFormat,
@@ -488,10 +502,45 @@ fn animated(
     // The count pass decodes only. An encode is much slower than a decode, so the frames
     // that the copy does not keep are never encoded (R-COVER-6 item 3).
     let count = count_frames(first, options)?;
-    let step = count.div_ceil(MAX_FRAMES).max(1);
-    let again = open_anim(path, format, options)?
-        .ok_or_else(|| DecodeError::Failed("the original changed during the decode".to_owned()))?;
-    encode_pass(again, step, options)
+    let mut step = count.div_ceil(MAX_FRAMES).max(1);
+    let mut targets = SIDES.to_vec();
+    let mut copies = Vec::new();
+    for doubles in 0..=MAX_STEP_DOUBLES {
+        let anim = open_anim(path, format, options)?.ok_or_else(|| {
+            DecodeError::Failed("the original changed during the decode".to_owned())
+        })?;
+        let mut over_limit = Vec::new();
+        for result in encode_pass(anim, step, &targets, options)? {
+            let side = result.side;
+            match result.animation {
+                Some(bytes) if bytes.len() as u64 <= byte_limit(side, options) => {
+                    copies.push(SideCopy {
+                        result: SideResult {
+                            side,
+                            kind: Kind::Animated,
+                            frames: result.kept,
+                            bytes: bytes.len() as u64,
+                        },
+                        bytes,
+                    })
+                }
+                // A copy over its limit gets a pass with the step doubled, each side
+                // separately. A pass that can keep only one frame does not run.
+                Some(_) if doubles < MAX_STEP_DOUBLES && result.kept > 2 => over_limit.push(side),
+                // The last pass was over the limit, or only one frame stays: a still copy
+                // of the first frame (R-COVER-2 item 6).
+                _ => copies.push(still_copy(&result.first, side)?),
+            }
+        }
+        if over_limit.is_empty() {
+            break;
+        }
+        targets = over_limit;
+        step = step.saturating_mul(2);
+    }
+    // The copies are in the order of `SIDES`.
+    copies.sort_by_key(|copy| copy.result.side);
+    Ok(copies)
 }
 
 fn still(
@@ -518,9 +567,16 @@ fn still(
 /// Makes the two copies of one original, in the order of `SIDES`.
 ///
 /// The pixel check reads only the headers, before the decode (R-COVER-6 item 2).
-pub fn decode_file(path: &Path, options: &DecodeOptions) -> Result<Vec<SideCopy>, DecodeError> {
+/// The function calls `on_animated` when the original has an animation, before it reads
+/// the frames. A GIF counts as an animation here, also when it has only one frame.
+pub fn decode_file(
+    path: &Path,
+    options: &DecodeOptions,
+    on_animated: impl FnOnce(),
+) -> Result<Vec<SideCopy>, DecodeError> {
     let format = detect_format(path)?;
     if let Some(anim) = open_anim(path, format, options)? {
+        on_animated();
         return animated(path, format, anim, options);
     }
     still(path, format, options)

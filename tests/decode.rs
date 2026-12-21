@@ -14,8 +14,8 @@ use image::codecs::png::PngEncoder;
 use image::{Delay, Frame, ImageEncoder, Rgba, RgbaImage};
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use musicindex_covers::{
-    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DecodeOutcome, Kind, SideResult, output_dir,
-    run_decode_with_exe,
+    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DecodeLimits, DecodeOutcome, Kind, SideResult,
+    output_dir, run_decode_with_exe,
 };
 use zenwebp::mux::{AnimationConfig, AnimationDecoder, AnimationEncoder};
 use zenwebp::{EncoderConfig, PixelLayout};
@@ -49,12 +49,30 @@ impl Drop for TempDir {
 }
 
 fn run(path: &Path, address_space: u64, pixels: u64, limit: Duration) -> DecodeOutcome {
-    run_decode_with_exe(Path::new(EXE), path, address_space, pixels, limit, None)
+    let limits = DecodeLimits {
+        max_address_space: address_space,
+        max_pixels: pixels,
+        still_time: limit,
+        animated_time: limit,
+        ..DecodeLimits::default()
+    };
+    run_decode_with_exe(Path::new(EXE), path, &limits, None)
 }
 
 /// Runs the decode and gives the two results and the two files.
 fn decode(path: &Path) -> (Vec<SideResult>, [Vec<u8>; 2]) {
-    match run(path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT) {
+    decode_with_byte_limits(path, DecodeLimits::default().byte_limits)
+}
+
+/// Runs the decode with size limits that the test sets for the two animated copies.
+fn decode_with_byte_limits(path: &Path, byte_limits: [u64; 2]) -> (Vec<SideResult>, [Vec<u8>; 2]) {
+    let limits = DecodeLimits {
+        still_time: LIMIT,
+        animated_time: LIMIT,
+        byte_limits,
+        ..DecodeLimits::default()
+    };
+    match run_decode_with_exe(Path::new(EXE), path, &limits, None) {
         DecodeOutcome::Done(sides) => {
             let out = output_dir(path);
             let a = fs::read(out.join("192.webp")).expect("copy 192");
@@ -404,15 +422,8 @@ fn original_of_720_frames_runs_through_the_limits() {
     let all: Vec<u32> = frames.iter().map(|f| f.1).collect();
     let path = dir.file("long.gif", &gif_bytes(&frames, Repeat::Infinite));
     let start = Instant::now();
-    // The limits are the defaults of R-COVER-6: 256 MiB and 30 s.
-    let outcome = run_decode_with_exe(
-        Path::new(EXE),
-        &path,
-        DEFAULT_MAX_ADDRESS_SPACE,
-        DEFAULT_MAX_PIXELS,
-        Duration::from_secs(30),
-        None,
-    );
+    // The limits are the defaults of R-COVER-6: 256 MiB, and 120 s for an animated original.
+    let outcome = run_decode_with_exe(Path::new(EXE), &path, &DecodeLimits::default(), None);
     eprintln!("720 frames: {:?}", start.elapsed());
     let DecodeOutcome::Done(sides) = outcome else {
         panic!("the decode gave {outcome:?}");
@@ -456,40 +467,107 @@ fn original_of_150_frames_keeps_each_frame() {
     check_animated_copy(&sides, &files, &all, zenwebp::decoder::LoopCount::Forever);
 }
 
-/// A frame of noise on all pixels. Its copy is large.
-fn noise_frame(size: u32, index: u32) -> RgbaImage {
-    let mut seed = index.wrapping_mul(40503).wrapping_add(7);
-    RgbaImage::from_fn(size, size, |_, _| {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let v = seed.to_be_bytes();
-        Rgba([v[0], v[1], v[2], 255])
-    })
+// The tries with fewer frames (R-COVER-2 item 6). The tests set the size limits.
+
+/// An original of 16 frames. Its two copies are the same, because it is smaller than 192 pixels.
+fn sixteen_frames(dir: &TempDir) -> (PathBuf, Vec<u32>) {
+    let frames = small_frames(16, 64);
+    let all = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("tries.gif", &gif_bytes(&frames, Repeat::Infinite));
+    (path, all)
+}
+
+/// The size of the animated copy of each try: all frames, a half and a quarter.
+fn try_sizes(path: &Path) -> [u64; 3] {
+    let (full, _) = decode_with_byte_limits(path, [u64::MAX; 2]);
+    assert_eq!(full[0].frames, 16);
+    let (half, _) = decode_with_byte_limits(path, [full[0].bytes - 1; 2]);
+    assert_eq!(half[0].frames, 8, "{half:?}");
+    let (quarter, _) = decode_with_byte_limits(path, [half[0].bytes - 1; 2]);
+    assert_eq!(quarter[0].frames, 4, "{quarter:?}");
+    assert!(quarter[0].bytes < half[0].bytes && half[0].bytes < full[0].bytes);
+    [full[0].bytes, half[0].bytes, quarter[0].bytes]
 }
 
 #[test]
-fn copy_over_its_limit_is_a_still_copy_of_the_first_frame() {
-    let dir = TempDir::new("big");
-    // 40 frames of noise: each copy is far larger than 512 KiB and 2 MiB.
-    let frames: Vec<(RgbaImage, u32)> = (0..40).map(|i| (noise_frame(520, i), 50)).collect();
-    let path = dir.file("noise.png", &apng_bytes(&frames, 0));
-    let (sides, files) = decode(&path);
-    for (side, file) in sides.iter().zip(&files) {
+fn copy_over_its_limit_at_the_first_try_has_a_half_of_the_frames() {
+    let dir = TempDir::new("half");
+    let (path, all) = sixteen_frames(&dir);
+    let [full, _, _] = try_sizes(&path);
+    let (sides, files) = decode_with_byte_limits(&path, [full - 1; 2]);
+    let expected = stepped_times(&all, 2);
+    assert_eq!(expected.len(), 8);
+    check_animated_copy(
+        &sides,
+        &files,
+        &expected,
+        zenwebp::decoder::LoopCount::Forever,
+    );
+    assert_eq!(expected.iter().sum::<u32>(), all.iter().sum::<u32>());
+}
+
+#[test]
+fn copy_over_its_limit_at_two_tries_has_a_quarter_of_the_frames() {
+    let dir = TempDir::new("quarter");
+    let (path, all) = sixteen_frames(&dir);
+    let [_, half, _] = try_sizes(&path);
+    let (sides, files) = decode_with_byte_limits(&path, [half - 1; 2]);
+    let expected = stepped_times(&all, 4);
+    assert_eq!(expected.len(), 4);
+    check_animated_copy(
+        &sides,
+        &files,
+        &expected,
+        zenwebp::decoder::LoopCount::Forever,
+    );
+    assert_eq!(expected.iter().sum::<u32>(), all.iter().sum::<u32>());
+}
+
+/// Proves that each copy is a still copy of the first frame of `first`.
+fn check_still_copy_of(sides: &[SideResult], files: &[Vec<u8>; 2], first: &RgbaImage) {
+    for (side, file) in sides.iter().zip(files) {
         assert_eq!(side.kind, Kind::Still, "side {}", side.side);
         assert_eq!(side.frames, 1);
-        let (_, w, h) = still_pixels(file);
-        assert_eq!(w, h);
+        let (px, w, h) = still_pixels(file);
+        assert_eq!((w, h), first.dimensions());
+        // A point of the gradient, far from the block of noise of the first frame.
+        let expected = first.get_pixel(60, 60);
+        assert!(near(
+            pixel(&px, w, 60, 60),
+            [expected[0], expected[1], expected[2]],
+            30
+        ));
     }
+}
+
+#[test]
+fn copy_over_its_limit_at_three_tries_is_a_still_copy_of_the_first_frame() {
+    let dir = TempDir::new("still3");
+    let (path, _) = sixteen_frames(&dir);
+    let [_, _, quarter] = try_sizes(&path);
+    let (sides, files) = decode_with_byte_limits(&path, [quarter - 1; 2]);
+    check_still_copy_of(&sides, &files, &moving_frame(64, 0));
+}
+
+#[test]
+fn original_of_two_frames_over_its_limit_gives_a_still_copy() {
+    let dir = TempDir::new("two");
+    let frames = small_frames(2, 64);
+    let path = dir.file("two.gif", &gif_bytes(&frames, Repeat::Infinite));
+    let (sides, files) = decode_with_byte_limits(&path, [1; 2]);
+    check_still_copy_of(&sides, &files, &moving_frame(64, 0));
 }
 
 #[test]
 fn sides_are_separate_when_only_one_copy_is_over_its_limit() {
     let dir = TempDir::new("sep");
-    // 16 frames: the copy of 192 is under 512 KiB and the copy of 512 is over 2 MiB.
-    let frames: Vec<(RgbaImage, u32)> = (0..16).map(|i| (noise_frame(520, i), 50)).collect();
-    let path = dir.file("noise.png", &apng_bytes(&frames, 0));
-    let (sides, _) = decode(&path);
+    let (path, all) = sixteen_frames(&dir);
+    let (sides, files) = decode_with_byte_limits(&path, [u64::MAX, 1]);
     assert_eq!(sides[0].kind, Kind::Animated, "{sides:?}");
+    assert_eq!(sides[0].frames, 16);
+    assert_eq!(animation_of(&files[0]).0, all);
     assert_eq!(sides[1].kind, Kind::Still, "{sides:?}");
+    assert_eq!(sides[1].side, 512);
 }
 
 // Item 13: the limits
@@ -536,17 +614,36 @@ fn a_decode_that_does_not_end_is_a_stop_after_the_time_limit() {
     let dir = TempDir::new("sleep");
     let path = dir.file("a.png", &png_bytes(&red_blue(64, 64), None));
     let start = Instant::now();
-    let outcome = run_decode_with_exe(
-        Path::new(EXE),
-        &path,
-        DEFAULT_MAX_ADDRESS_SPACE,
-        DEFAULT_MAX_PIXELS,
-        Duration::from_millis(300),
-        Some(30),
-    );
+    // The parent stops the process at the time limit of an animated original.
+    let limits = DecodeLimits {
+        still_time: LIMIT,
+        animated_time: Duration::from_millis(300),
+        ..DecodeLimits::default()
+    };
+    let outcome = run_decode_with_exe(Path::new(EXE), &path, &limits, Some(30));
     assert!(
         matches!(&outcome, DecodeOutcome::Stopped(r) if r.contains("time limit")),
         "{outcome:?}"
     );
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_still_decode_that_does_not_end_is_a_stop_after_its_shorter_time_limit() {
+    let dir = TempDir::new("sleep-still");
+    let path = dir.file("a.png", &png_bytes(&red_blue(64, 64), None));
+    let start = Instant::now();
+    // The process did not find an animation, so it stops itself at the time limit of a still original.
+    let limits = DecodeLimits {
+        still_time: Duration::from_millis(300),
+        animated_time: LIMIT,
+        ..DecodeLimits::default()
+    };
+    let outcome = run_decode_with_exe(Path::new(EXE), &path, &limits, Some(30));
+    assert!(
+        matches!(&outcome, DecodeOutcome::Stopped(r) if r.contains("time limit of 300 ms for a still original")),
+        "{outcome:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!output_dir(&path).exists());
 }

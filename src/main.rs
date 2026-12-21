@@ -4,21 +4,24 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use musicindex_covers::{
-    DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DecodeError, DecodeOptions, GuardedOriginals,
-    LibCoverKeys, ProcessDecoder, Report, RunInputs, RunOptions, RunReport, SIDES, State,
-    available_space, cover_user_agent, decode_file, run,
+    DEFAULT_BYTE_LIMITS, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DEFAULT_STILL_TIME_LIMIT,
+    DecodeError, DecodeOptions, GuardedOriginals, LibCoverKeys, ProcessDecoder, Report, RunInputs,
+    RunOptions, RunReport, SIDES, State, available_space, cover_user_agent, decode_file, run,
 };
 use musicindex_runner_common::{fetch::GuardAdapter, settings::setting};
 
 const USAGE: &str = "usage: musicindex-covers [--once]\n       \
 musicindex-covers decode --input FILE --out DIR \
-[--max-pixels N] [--max-address-space BYTES]";
+[--max-pixels N] [--max-address-space BYTES] \
+[--max-bytes-192 BYTES] [--max-bytes-512 BYTES] [--still-time-limit-ms MS]";
 const RUN_INTERVAL: Duration = Duration::from_secs(3_600);
 const MAX_INDEX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -28,6 +31,8 @@ struct Args {
     out: PathBuf,
     max_pixels: u64,
     max_address_space: u64,
+    byte_limits: [u64; 2],
+    still_time_limit: Duration,
     test_sleep: Option<u64>,
 }
 
@@ -39,6 +44,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out = None;
     let mut max_pixels = DEFAULT_MAX_PIXELS;
     let mut max_address_space = DEFAULT_MAX_ADDRESS_SPACE;
+    let mut byte_limits = DEFAULT_BYTE_LIMITS;
+    let mut still_time_limit = DEFAULT_STILL_TIME_LIMIT;
     let mut test_sleep = None;
     let mut rest = args[1..].iter();
     while let Some(name) = rest.next() {
@@ -54,6 +61,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--out" => out = Some(PathBuf::from(value)),
             "--max-pixels" => max_pixels = number(value)?,
             "--max-address-space" => max_address_space = number(value)?,
+            "--max-bytes-192" => byte_limits[0] = number(value)?,
+            "--max-bytes-512" => byte_limits[1] = number(value)?,
+            "--still-time-limit-ms" => still_time_limit = Duration::from_millis(number(value)?),
             // Hidden argument for the tests: the process waits and does nothing else.
             "--test-sleep" => test_sleep = Some(number(value)?),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -64,6 +74,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out: out.ok_or("missing --out")?,
         max_pixels,
         max_address_space,
+        byte_limits,
+        still_time_limit,
         test_sleep,
     })
 }
@@ -73,6 +85,26 @@ fn print_report(report: &Report) {
         Ok(line) => println!("{line}"),
         Err(error) => eprintln!("cannot write the report: {error}"),
     }
+}
+
+/// Stops the process after `limit` when the original is not animated (R-COVER-6 item 2).
+///
+/// The parent process applies the longer time limit of an animated original.
+fn start_still_time_limit(limit: Duration, animated: Arc<AtomicBool>) -> std::io::Result<()> {
+    thread::Builder::new()
+        // The thread does almost nothing, so it takes little of the address space limit.
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            thread::sleep(limit);
+            if !animated.load(Ordering::Relaxed) {
+                eprintln!(
+                    "the time limit of {} ms for a still original ended the process",
+                    limit.as_millis()
+                );
+                std::process::exit(3);
+            }
+        })
+        .map(|_| ())
 }
 
 fn run_decode_command(args: &Args) -> ExitCode {
@@ -85,6 +117,11 @@ fn run_decode_command(args: &Args) -> ExitCode {
         eprintln!("cannot set the address space limit: {error}");
         return ExitCode::from(1);
     }
+    let animated = Arc::new(AtomicBool::new(false));
+    if let Err(error) = start_still_time_limit(args.still_time_limit, Arc::clone(&animated)) {
+        eprintln!("cannot start the time limit of a still original: {error}");
+        return ExitCode::from(1);
+    }
     if let Some(seconds) = args.test_sleep {
         std::thread::sleep(Duration::from_secs(seconds));
         return ExitCode::SUCCESS;
@@ -92,8 +129,11 @@ fn run_decode_command(args: &Args) -> ExitCode {
     let options = DecodeOptions {
         max_pixels: args.max_pixels,
         max_address_space: args.max_address_space,
+        byte_limits: args.byte_limits,
     };
-    match decode_file(&args.input, &options) {
+    match decode_file(&args.input, &options, || {
+        animated.store(true, Ordering::Relaxed);
+    }) {
         Ok(copies) => {
             if let Err(error) = fs::create_dir_all(&args.out) {
                 eprintln!("cannot make the output folder: {error}");

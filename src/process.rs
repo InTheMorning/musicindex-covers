@@ -9,14 +9,42 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::decode::SideResult;
+use crate::decode::{DEFAULT_BYTE_LIMITS, SideResult};
 
 /// The default pixel limit of each frame (R-COVER-6 item 2).
 pub const DEFAULT_MAX_PIXELS: u64 = 24_000_000;
 /// The default address space limit, 256 MiB (R-COVER-6 item 2).
 pub const DEFAULT_MAX_ADDRESS_SPACE: u64 = 268_435_456;
-/// The default time limit for the two passes together (R-COVER-6 item 3).
-pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The default time limit of a still original (R-COVER-6 item 2).
+pub const DEFAULT_STILL_TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The default time limit of an animated original, for all passes together (R-COVER-6 items 2 and 3).
+pub const DEFAULT_ANIMATED_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// The limits of one decode process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    pub max_address_space: u64,
+    pub max_pixels: u64,
+    /// The decode process stops itself after this time when the original is still.
+    pub still_time: Duration,
+    /// The parent stops the decode process after this time.
+    pub animated_time: Duration,
+    /// The size limits of an animated copy, in the order of `SIDES`.
+    pub byte_limits: [u64; 2],
+}
+
+impl Default for DecodeLimits {
+    /// The limits of ADR 0137 R-COVER-2 item 4 and R-COVER-6 item 2.
+    fn default() -> Self {
+        Self {
+            max_address_space: DEFAULT_MAX_ADDRESS_SPACE,
+            max_pixels: DEFAULT_MAX_PIXELS,
+            still_time: DEFAULT_STILL_TIME_LIMIT,
+            animated_time: DEFAULT_ANIMATED_TIME_LIMIT,
+            byte_limits: DEFAULT_BYTE_LIMITS,
+        }
+    }
+}
 
 /// The JSON line that the decode command writes on standard output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,41 +87,26 @@ fn drain<R: Read + Send + 'static>(mut stream: R, cap: u64) -> thread::JoinHandl
 ///
 /// Use `run_decode_with_exe` when the running program is not the cover runner binary.
 #[must_use]
-pub fn run_decode(
-    path: &Path,
-    max_address_space: u64,
-    max_pixels: u64,
-    limit: Duration,
-) -> DecodeOutcome {
+pub fn run_decode(path: &Path, limits: &DecodeLimits) -> DecodeOutcome {
     match std::env::current_exe() {
-        Ok(exe) => run_decode_with_exe(&exe, path, max_address_space, max_pixels, limit, None),
+        Ok(exe) => run_decode_with_exe(&exe, path, limits, None),
         Err(error) => DecodeOutcome::Stopped(format!("cannot find the own binary: {error}")),
     }
 }
 
-/// Starts the decode process with the binary `exe` and stops it after `limit`.
+/// Starts the decode process with the binary `exe` and stops it after `limits.animated_time`.
 ///
 /// `test_sleep` is for the tests: the process waits for that many seconds.
 #[must_use]
 pub fn run_decode_with_exe(
     exe: &Path,
     path: &Path,
-    max_address_space: u64,
-    max_pixels: u64,
-    limit: Duration,
+    limits: &DecodeLimits,
     test_sleep: Option<u64>,
 ) -> DecodeOutcome {
     let out = output_dir(path);
     let _ = fs::remove_dir_all(&out);
-    let outcome = spawn_and_wait(
-        exe,
-        path,
-        &out,
-        max_address_space,
-        max_pixels,
-        limit,
-        test_sleep,
-    );
+    let outcome = spawn_and_wait(exe, path, &out, limits, test_sleep);
     if !matches!(outcome, DecodeOutcome::Done(_)) {
         let _ = fs::remove_dir_all(&out);
     }
@@ -104,11 +117,10 @@ fn spawn_and_wait(
     exe: &Path,
     path: &Path,
     out: &Path,
-    max_address_space: u64,
-    max_pixels: u64,
-    limit: Duration,
+    limits: &DecodeLimits,
     test_sleep: Option<u64>,
 ) -> DecodeOutcome {
+    let limit = limits.animated_time;
     let mut command = Command::new(exe);
     command
         .arg("decode")
@@ -117,9 +129,15 @@ fn spawn_and_wait(
         .arg("--out")
         .arg(out)
         .arg("--max-pixels")
-        .arg(max_pixels.to_string())
+        .arg(limits.max_pixels.to_string())
         .arg("--max-address-space")
-        .arg(max_address_space.to_string());
+        .arg(limits.max_address_space.to_string())
+        .arg("--max-bytes-192")
+        .arg(limits.byte_limits[0].to_string())
+        .arg("--max-bytes-512")
+        .arg(limits.byte_limits[1].to_string())
+        .arg("--still-time-limit-ms")
+        .arg(limits.still_time.as_millis().to_string());
     if let Some(seconds) = test_sleep {
         command.arg("--test-sleep").arg(seconds.to_string());
     }
