@@ -157,6 +157,8 @@ impl Fixture {
                 state: &mut self.state,
                 copies_dir: &self.out,
                 now,
+                // The clock of a test does not move during a run.
+                elapsed: &|| Duration::ZERO,
                 options: &self.options,
             },
             |url| index(url).map(|value| serde_json::to_vec(&value).unwrap()),

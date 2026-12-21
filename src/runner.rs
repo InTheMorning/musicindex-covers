@@ -4,7 +4,7 @@ use std::{
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -152,6 +152,9 @@ pub struct RunInputs<'a> {
     pub state: &'a mut State,
     pub copies_dir: &'a Path,
     pub now: DateTime<Utc>,
+    /// Gives the time since `now`. The runner adds it to `now` for each time that it records.
+    /// A test gives a fixed time here, so the speed of the computer does not change its result.
+    pub elapsed: &'a dyn Fn() -> Duration,
     pub options: &'a RunOptions,
 }
 
@@ -183,7 +186,6 @@ pub fn run(
         original: options.work_dir.join("original"),
         inputs,
         free_space,
-        started: Instant::now(),
         total_bytes: 0,
         attempted: HashSet::new(),
         stopped_hosts: HashSet::new(),
@@ -208,7 +210,6 @@ struct Runner<'a, S> {
     free_space: S,
     version_dir: PathBuf,
     original: PathBuf,
-    started: Instant,
     total_bytes: u64,
     attempted: HashSet<String>,
     stopped_hosts: HashSet<String>,
@@ -325,7 +326,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         self.inputs
             .now
             .timestamp()
-            .saturating_add(duration_seconds(self.started.elapsed()))
+            .saturating_add(duration_seconds((self.inputs.elapsed)()))
     }
 
     fn download_if_due(&mut self, cover: &Cover) -> Result<()> {

@@ -195,6 +195,7 @@ fn one_run(now: DateTime<Utc>) -> Result<RunReport> {
         GuardedOriginals::new(&user_agent).context("The download runtime could not start.")?;
     let adapter = GuardAdapter::new(&user_agent, MAX_INDEX_BODY_BYTES)
         .context("The index runtime could not start.")?;
+    let started = Instant::now();
     Ok(run(
         RunInputs {
             keys: &LibCoverKeys,
@@ -203,6 +204,7 @@ fn one_run(now: DateTime<Utc>) -> Result<RunReport> {
             state: &mut state,
             copies_dir: &copies_dir,
             now,
+            elapsed: &|| started.elapsed(),
             options: &options,
         },
         |url| adapter.request(url),
