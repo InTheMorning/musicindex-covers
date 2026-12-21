@@ -15,7 +15,7 @@ use crate::{CoverKeys, OriginalOutcome, Originals, Validators};
 const MAX_REDIRECTS: usize = 3;
 const HOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 115 * 1024 * 1024;
 const REDIRECT_PAUSE: Duration = Duration::from_millis(500);
 
 /// Gives the User-Agent text for cover runner requests.

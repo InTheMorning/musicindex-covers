@@ -308,15 +308,15 @@ fn a_fourth_redirect_fails_before_the_next_request() {
 }
 
 #[test]
-fn a_body_larger_than_20_mib_fails() {
+fn a_body_larger_than_115_mib_fails() {
     let server = Server::start();
     server.respond(
         "/cover",
-        ResponseTemplate::new(200).set_body_bytes(vec![0; 20 * 1024 * 1024 + 1]),
+        ResponseTemplate::new(200).set_body_bytes(vec![0; 115 * 1024 * 1024 + 1]),
     );
     let outcome = server.download(&server.url("/cover"), None);
     assert!(
-        matches!(outcome, OriginalOutcome::Failed(reason) if reason.contains("20971520 bytes"))
+        matches!(outcome, OriginalOutcome::Failed(reason) if reason.contains("120586240 bytes"))
     );
     assert!(!server.target().exists());
 }
