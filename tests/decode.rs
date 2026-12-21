@@ -455,6 +455,31 @@ fn original_of_720_frames_runs_through_the_limits() {
 }
 
 #[test]
+fn original_of_720_frames_over_its_limit_has_72_or_36_frames() {
+    let dir = TempDir::new("f720-tries");
+    let frames = small_frames(720, 64);
+    let all: Vec<u32> = frames.iter().map(|f| f.1).collect();
+    let path = dir.file("long.gif", &gif_bytes(&frames, Repeat::Infinite));
+    // The first try keeps each fifth frame. Each further try doubles that step.
+    let (first, _) = decode_with_byte_limits(&path, [u64::MAX; 2]);
+    assert_eq!(first[0].frames, 144);
+    let mut limit = first[0].bytes - 1;
+    for (step, count) in [(10, 72), (20, 36)] {
+        let (sides, files) = decode_with_byte_limits(&path, [limit; 2]);
+        let expected = stepped_times(&all, step);
+        assert_eq!(expected.len(), count);
+        check_animated_copy(
+            &sides,
+            &files,
+            &expected,
+            zenwebp::decoder::LoopCount::Forever,
+        );
+        assert_eq!(expected.iter().sum::<u32>(), all.iter().sum::<u32>());
+        limit = sides[0].bytes - 1;
+    }
+}
+
+#[test]
 fn original_of_151_frames_keeps_every_second_frame() {
     let dir = TempDir::new("f151");
     let frames = small_frames(151, 64);
