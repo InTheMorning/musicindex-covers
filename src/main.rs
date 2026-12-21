@@ -12,12 +12,9 @@ use chrono::{DateTime, Utc};
 use musicindex_covers::{
     DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, DecodeError, DecodeOptions, GuardedOriginals,
     LibCoverKeys, ProcessDecoder, Report, RunInputs, RunOptions, RunReport, SIDES, State,
-    available_space, decode_file, run,
+    available_space, cover_user_agent, decode_file, run,
 };
-use musicindex_runner_common::{
-    fetch::{GuardAdapter, user_agent},
-    settings::setting,
-};
+use musicindex_runner_common::{fetch::GuardAdapter, settings::setting};
 
 const USAGE: &str = "usage: musicindex-covers [--once]\n       \
 musicindex-covers decode --input FILE --out DIR \
@@ -142,8 +139,10 @@ fn one_run(now: DateTime<Utc>) -> Result<RunReport> {
         .context("COVERS_INDEX must contain a valid URL.")?;
     let options = RunOptions::new(index);
     let mut state = State::from_env().context("The runner could not open the cover state.")?;
-    let mut originals = GuardedOriginals::new().context("The download runtime could not start.")?;
-    let user_agent = user_agent("musicindex-covers", env!("CARGO_PKG_VERSION"));
+    let contact_url = setting("COVERS_CONTACT_URL", "https://musicindex.org");
+    let user_agent = cover_user_agent(&contact_url);
+    let mut originals =
+        GuardedOriginals::new(&user_agent).context("The download runtime could not start.")?;
     let adapter = GuardAdapter::new(&user_agent, MAX_INDEX_BODY_BYTES)
         .context("The index runtime could not start.")?;
     Ok(run(

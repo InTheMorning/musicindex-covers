@@ -2,8 +2,7 @@ name: musicindex-covers
 
 services:
   covers:
-    build: .
-    image: musicindex-covers
+    image: "${COVERS_IMAGE:-ghcr.io/inthemorning/musicindex-covers}:${COVERS_VERSION:?Set COVERS_VERSION.}"
     restart: unless-stopped
     # Limit the log to three files of 20 MB each.
     logging:
@@ -20,9 +19,11 @@ services:
     read_only: true
     user: "10001:10001"
     volumes:
-      - "/srv/http/musicindex/art:/art"
+      - "${COVERS_ART_DIR:?Set COVERS_ART_DIR.}:/art"
       - covers-state:/state
     environment:
+      COVERS_INDEX: ${COVERS_INDEX:-https://api.musicindex.org}
+      COVERS_CONTACT_URL: ${COVERS_CONTACT_URL:-https://musicindex.org}
       # Folder for the cover copies.
       COVERS_OUT: /art
       # SQLite state file.

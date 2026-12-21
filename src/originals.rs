@@ -7,7 +7,6 @@ use std::{
 };
 
 use musicindex_fetch_guard::{GuardError, GuardedFetch, HopRequest};
-use musicindex_runner_common::fetch::user_agent;
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
@@ -18,6 +17,14 @@ const HOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 const REDIRECT_PAUSE: Duration = Duration::from_millis(500);
+
+/// Gives the User-Agent text for cover runner requests.
+pub fn cover_user_agent(contact_url: &str) -> String {
+    format!(
+        "musicindex-covers/{} (+{contact_url})",
+        env!("CARGO_PKG_VERSION")
+    )
+}
 
 /// Gives cover keys from musicindex-lib.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,8 +48,7 @@ impl GuardedOriginals {
     ///
     /// # Errors
     /// Returns an error if the runtime cannot start.
-    pub fn new() -> io::Result<Self> {
-        let user_agent = user_agent("musicindex-covers", env!("CARGO_PKG_VERSION"));
+    pub fn new(user_agent: &str) -> io::Result<Self> {
         Self::with_guard(GuardedFetch::new(user_agent))
     }
 

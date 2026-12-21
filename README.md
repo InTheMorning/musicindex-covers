@@ -1,0 +1,103 @@
+# Music Index Cover Runner
+
+The cover runner reads a Music Index catalog and makes small WebP copies of its cover images.
+It stores its state in SQLite and checks the originals for changes.
+The runner starts a run at startup and then starts one each hour. Use `--once` for one run.
+The runner uses the AGPL-3.0-only license. [LICENSE](LICENSE)
+
+ADR 0137 defines the cover addresses, image rules and limits. [ADR 0137](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0137-a-cover-runner-makes-small-copies-of-the-covers.md)
+
+ADR 0160 defines the repository, release and deployment rules. [ADR 0160](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0160-the-cover-runner-lives-in-its-own-public-repository.md)
+
+## Runner settings
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `COVERS_OUT` | `/art` | Folder for the cover copies. |
+| `COVERS_STATE` | `/state/covers.sqlite` | SQLite state file. |
+| `COVERS_WORK` | `/state/work` | Work folder for downloads and image conversion. |
+| `SQLITE_TMPDIR` | `/state` in Compose. SQLite selects a temporary folder when this setting is unset. | Folder for SQLite temporary files. |
+| `COVERS_INDEX` | `https://api.musicindex.org` | Base URL of the catalog API. |
+| `COVERS_CONTACT_URL` | `https://musicindex.org` | Contact URL in the User-Agent header of catalog and image requests. |
+
+## Deploy a release
+
+For the first public release, set the GHCR package visibility to public after the workflow publishes the image.
+
+Install `rsync` on your computer and on the VPS. Make sure you can connect to the VPS with SSH.
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| `VPS` | Required | SSH target of the VPS. |
+| `VPS_DIR` | Required | Runner folder on the VPS. |
+| `COVERS_ART_DIR` | Required | Art folder on the VPS. Compose mounts this folder at `/art`. |
+| `GHCR_PREFIX` | Unset | Optional registry and owner. The script adds `/musicindex-covers` to set `COVERS_IMAGE`. |
+| `COVERS_INDEX` | `https://api.musicindex.org` | Optional catalog API override. |
+| `COVERS_CONTACT_URL` | `https://musicindex.org` | Optional contact URL override. |
+| `COVERS_IMAGE` | `ghcr.io/inthemorning/musicindex-covers` | Image name in the Compose `.env` file. |
+| `COVERS_VERSION` | Required | Image tag in the Compose `.env` file. The script sets it from the command argument. |
+
+1. Install Docker with Compose on the VPS.
+2. Copy `deploy.env.example` to `deploy.env`.
+3. Set the values for your server in `deploy.env`. The script uses environment values before values from this file.
+4. On the VPS, create the art folder with the user and group of the container.
+
+   ```sh
+   sudo install -d -o 10001 -g 10001 /srv/www/example.org/art
+   ```
+
+5. Use the deploy script from your computer. Use the version of a published image.
+
+   ```sh
+   ./deploy.sh 0.1.0
+   ```
+
+The script transfers `compose.yaml` and writes `.env` on the VPS. It pulls the image before it updates the container.
+
+## Build the image locally
+
+Use this command from the root of the cover repository.
+
+```sh
+docker build --platform linux/amd64 -t musicindex-covers:local .
+```
+
+## Serve the cover copies
+
+Add this map to the nginx `http` block.
+
+```nginx
+map $status $musicindex_art_cache_control {
+    default "no-store";
+    200 "public, max-age=604800";
+    206 "public, max-age=604800";
+    304 "public, max-age=604800";
+}
+```
+
+Add this location to the HTTPS server block for `example.org`. Set `root` to the parent of the art folder.
+
+```nginx
+location ^~ /art/v1/ {
+    root /srv/www/example.org;
+    add_header Cache-Control $musicindex_art_cache_control always;
+    add_header Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'; object-src 'none'" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    access_log off;
+    log_not_found off;
+    try_files $uri =404;
+    types { image/webp webp; }
+}
+```
+
+Add `image_cache` to the node service list at `/.well-known/musicindex.json`. Use the public base URL of the art folder.
+
+```json
+{
+  "version": 1,
+  "index": "https://index.example.org",
+  "image_cache": "https://example.org/art"
+}
+```

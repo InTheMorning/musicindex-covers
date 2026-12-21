@@ -9,6 +9,7 @@ use std::{
 
 use musicindex_covers::{
     CoverKeys, GuardedOriginals, LibCoverKeys, OriginalOutcome, Originals, Validators,
+    cover_user_agent,
 };
 use musicindex_fetch_guard::GuardedFetch;
 use tempfile::TempDir;
@@ -20,6 +21,19 @@ use wiremock::{
 
 const ETAG: &str = "\"cover\"";
 const LAST_MODIFIED: &str = "Mon, 21 Dec 2026 12:00:00 GMT";
+
+#[test]
+fn the_user_agent_includes_the_contact_url() {
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        cover_user_agent("https://musicindex.org"),
+        format!("musicindex-covers/{version} (+https://musicindex.org)")
+    );
+    assert_eq!(
+        cover_user_agent("https://example.org/contact"),
+        format!("musicindex-covers/{version} (+https://example.org/contact)")
+    );
+}
 
 struct Server {
     runtime: Runtime,
@@ -308,12 +322,14 @@ fn a_body_larger_than_20_mib_fails() {
 #[test]
 fn the_production_guard_refuses_a_nonpublic_address_before_it_sends_a_request() {
     let server = Server::start();
-    let outcome = GuardedOriginals::new().unwrap().download(
-        &server.url("/cover"),
-        None,
-        &server.target(),
-        &HashSet::new(),
-    );
+    let outcome = GuardedOriginals::new(&cover_user_agent("https://musicindex.org"))
+        .unwrap()
+        .download(
+            &server.url("/cover"),
+            None,
+            &server.target(),
+            &HashSet::new(),
+        );
     assert!(
         matches!(outcome, OriginalOutcome::Failed(reason) if reason.contains("private or reserved address"))
     );
