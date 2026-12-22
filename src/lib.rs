@@ -5,6 +5,7 @@
 
 mod catalog;
 pub mod decode;
+mod limits;
 mod originals;
 pub mod process;
 mod runner;

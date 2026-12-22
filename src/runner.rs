@@ -16,6 +16,7 @@ use url::Url;
 use crate::{
     COPY_RULES, DecodeLimits, DecodeOutcome, SIDES, SideResult, State,
     catalog::{self, Catalog, Feed, Group},
+    limits::FeedLimits,
     output_dir, run_decode,
     state::{Cover, Frames, TrackState, host, valid_key},
 };
@@ -98,6 +99,12 @@ pub struct RunOptions {
     pub original_pause: Duration,
     pub max_copy_bytes: u64,
     pub min_free_bytes: u64,
+    pub max_feed_bytes: u64,
+    pub max_pair_bytes: u64,
+    pub new_feed_covers_time: Duration,
+    pub new_track_covers_time: Duration,
+    pub check_time: Duration,
+    pub feed_time: Duration,
 }
 
 impl RunOptions {
@@ -111,6 +118,12 @@ impl RunOptions {
             original_pause: Duration::from_millis(500),
             max_copy_bytes: 2 * (1 << 30),
             min_free_bytes: 5 * (1 << 30),
+            max_feed_bytes: 64 * (1 << 20),
+            max_pair_bytes: 5 * (1 << 20),
+            new_feed_covers_time: Duration::from_secs(30 * 60),
+            new_track_covers_time: Duration::from_secs(20 * 60),
+            check_time: Duration::from_secs(10 * 60),
+            feed_time: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -132,12 +145,14 @@ pub struct RunReport {
     pub downloads: usize,
     pub published: usize,
     pub removed: usize,
+    pub skipped_for_time: usize,
+    pub skipped_for_feed_limit: usize,
     pub disk_limit: Option<DiskLimit>,
     pub issues: Vec<String>,
     pub error: Option<anyhow::Error>,
 }
 
-/// The first disk limit that prevented publication during a run.
+/// The first disk limit that stopped downloads or publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiskLimit {
     CopyBytes,
@@ -187,6 +202,7 @@ pub fn run(
         inputs,
         free_space,
         total_bytes: 0,
+        feed_limits: FeedLimits::default(),
         attempted: HashSet::new(),
         stopped_hosts: HashSet::new(),
         report: RunReport::default(),
@@ -211,6 +227,7 @@ struct Runner<'a, S> {
     version_dir: PathBuf,
     original: PathBuf,
     total_bytes: u64,
+    feed_limits: FeedLimits,
     attempted: HashSet<String>,
     stopped_hosts: HashSet<String>,
     report: RunReport,
@@ -234,24 +251,46 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         if self.report.lists_complete {
             self.inputs.state.retire_absent(&feeds)?;
         }
-        for cover in self.inputs.state.covers(true)? {
-            if !cover.done {
-                self.download_if_due(&cover)?;
-            }
-        }
+        let options = self.inputs.options;
+        self.feed_limits.refresh(self.inputs.state.cover_uses()?);
+        let feed_covers = self.inputs.state.covers(true)?;
+        self.download_step(
+            feed_covers.iter().filter(|cover| !cover.done),
+            options.new_feed_covers_time,
+        )?;
+        drop(feed_covers);
         self.read_tracks(&mut catalog, &feeds)?;
+        self.feed_limits.refresh(self.inputs.state.cover_uses()?);
         let covers = self.inputs.state.covers(false)?;
-        for cover in &covers {
-            if !cover.done {
-                self.download_if_due(cover)?;
-            }
-        }
-        for cover in &covers {
-            if cover.done {
-                self.download_if_due(cover)?;
-            }
-        }
+        self.download_step(
+            covers.iter().filter(|cover| !cover.done && cover.is_track),
+            options.new_track_covers_time,
+        )?;
+        self.download_step(covers.iter().filter(|cover| cover.done), options.check_time)?;
         self.remove_expired()
+    }
+
+    fn download_step<'a>(
+        &mut self,
+        mut covers: impl Iterator<Item = &'a Cover>,
+        limit: Duration,
+    ) -> Result<()> {
+        let started = (self.inputs.elapsed)();
+        while let Some(cover) = covers.next() {
+            if self.report.disk_limit.is_some() {
+                break;
+            }
+            if (self.inputs.elapsed)().saturating_sub(started) >= limit {
+                let now = self.timestamp();
+                self.report.skipped_for_time += std::iter::once(cover)
+                    .chain(covers)
+                    .filter(|cover| self.is_due(cover, now))
+                    .count();
+                break;
+            }
+            self.download_if_due(cover)?;
+        }
+        Ok(())
     }
 
     fn prepare(&mut self) -> Result<()> {
@@ -329,9 +368,9 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             .saturating_add(duration_seconds((self.inputs.elapsed)()))
     }
 
-    fn download_if_due(&mut self, cover: &Cover) -> Result<()> {
+    fn is_due(&self, cover: &Cover, now: i64) -> bool {
         let due = match cover.next_try {
-            Some(retry) => retry <= self.timestamp(),
+            Some(retry) => retry <= now,
             None => {
                 !cover.done
                     || cover.remake_due()
@@ -340,23 +379,47 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                         .is_none_or(|last| last < last_check(&cover.key, self.inputs.now))
             }
         };
-        if !due
-            || self.attempted.contains(&cover.key)
-            || cover
+        due && !self.attempted.contains(&cover.key)
+            && !cover
                 .host
                 .as_ref()
                 .is_some_and(|host| self.stopped_hosts.contains(host))
-            || cover
+            && !cover
                 .validators
                 .url
                 .as_deref()
                 .and_then(host)
                 .is_some_and(|host| self.stopped_hosts.contains(&host))
+    }
+
+    fn download_if_due(&mut self, cover: &Cover) -> Result<()> {
+        if !self.is_due(cover, self.timestamp()) {
+            return Ok(());
+        }
+        let options = self.inputs.options;
+        if !self.feed_limits.has_time(&cover.key, options.feed_time) {
+            self.report.skipped_for_time += 1;
+            return Ok(());
+        }
+        if cover.bytes == [0; 2]
+            && !self.feed_limits.has_space(
+                &cover.key,
+                options.max_pair_bytes,
+                0,
+                options.max_feed_bytes,
+            )
         {
+            self.report.skipped_for_feed_limit += 1;
+            return Ok(());
+        }
+        if !self.can_write(options.max_pair_bytes, 0)? {
             return Ok(());
         }
         self.attempted.insert(cover.key.clone());
+        let started = (self.inputs.elapsed)();
         let result = self.download(cover);
+        self.feed_limits
+            .add_time(&cover.key, (self.inputs.elapsed)().saturating_sub(started));
         let cleanup = remove_file(&self.original).and(remove_folder(&output_dir(&self.original)));
         result.and(cleanup.map_err(Into::into))
     }
@@ -371,7 +434,8 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             && (cover.validators.etag.is_some() || cover.validators.last_modified.is_some()))
         .then_some(&cover.validators);
         let (mut outcome, mut answered_at) = self.request(&cover.url, validators);
-        if outcome == OriginalOutcome::NotModified {
+        // A 304 is an answer only to a request with a condition. Without one, it is a failure.
+        if validators.is_some() && outcome == OriginalOutcome::NotModified {
             if cover.done && copies_present(&folder)? {
                 return self.inputs.state.save_copy(
                     &cover.key,
@@ -380,6 +444,9 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                     answered_at,
                     None,
                 );
+            }
+            if !self.can_write(self.inputs.options.max_pair_bytes, 0)? {
+                return Ok(());
             }
             self.inputs.state.start_publish(&cover.key)?;
             remove_file(&self.original)?;
@@ -488,17 +555,26 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             bytes.iter().all(|&size| size > 0),
             "The decoder did not write both copies."
         );
+        let size = bytes[0].saturating_add(bytes[1]);
+        let earlier = cover.bytes[0].saturating_add(cover.bytes[1]);
+        if !self.can_write(size, earlier)? {
+            return self.defer_publish(cover, DAY);
+        }
+        if !self.feed_limits.has_space(
+            &cover.key,
+            size,
+            earlier,
+            self.inputs.options.max_feed_bytes,
+        ) {
+            self.report.skipped_for_feed_limit += 1;
+            return self.defer_publish(cover, WEEK);
+        }
         fs::create_dir_all(folder)?;
         let mut published_sizes = cover.bytes;
         for (index, name) in COPY_NAMES.iter().enumerate() {
             let size = bytes[index];
-            if !self.can_write(size)? {
-                if index == 0 {
-                    self.inputs
-                        .state
-                        .defer_publish(&cover.key, self.timestamp())?;
-                }
-                return Ok(());
+            if !self.can_write(size, 0)? {
+                return self.defer_publish(cover, DAY);
             }
             if index == 0 {
                 self.inputs.state.start_publish(&cover.key)?;
@@ -510,6 +586,8 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                 .total_bytes
                 .saturating_sub(cover.bytes[index])
                 .saturating_add(size);
+            self.feed_limits
+                .replace_bytes(&cover.key, cover.bytes[index], size);
             published_sizes[index] = size;
             self.inputs.state.save_sizes(&cover.key, published_sizes)?;
         }
@@ -520,13 +598,20 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         Ok(())
     }
 
-    fn can_write(&mut self, size: u64) -> Result<bool> {
-        let limit = if self.total_bytes >= self.inputs.options.max_copy_bytes
-            || self.total_bytes.saturating_add(size) > self.inputs.options.max_copy_bytes
-        {
+    fn defer_publish(&self, cover: &Cover, delay: i64) -> Result<()> {
+        self.inputs
+            .state
+            .defer_publish(&cover.key, self.timestamp().saturating_add(delay))
+    }
+
+    fn can_write(&mut self, size: u64, earlier: u64) -> Result<bool> {
+        let used = self.total_bytes.saturating_sub(earlier);
+        let total_limit = self.inputs.options.max_copy_bytes;
+        let limit = if used >= total_limit || size > total_limit - used {
             Some(DiskLimit::CopyBytes)
         } else if (self.free_space)(&self.version_dir)?
-            < self.inputs.options.min_free_bytes.saturating_add(size)
+            .checked_sub(size)
+            .is_none_or(|free| free < self.inputs.options.min_free_bytes)
         {
             Some(DiskLimit::FreeSpace)
         } else {
@@ -536,9 +621,11 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             if self.report.disk_limit.is_none() {
                 self.report.disk_limit = Some(limit);
                 match limit {
-                    DiskLimit::CopyBytes => eprintln!("The cover copy limit prevents publication."),
+                    DiskLimit::CopyBytes => {
+                        eprintln!("The cover copy limit stopped downloads or publication.")
+                    }
                     DiskLimit::FreeSpace => {
-                        eprintln!("The disk space reserve prevents cover publication.")
+                        eprintln!("The disk space reserve stopped downloads or publication.")
                     }
                 }
             }

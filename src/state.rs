@@ -12,6 +12,7 @@ use url::Url;
 use crate::{
     COPY_RULES, CoverKeys, Validators,
     catalog::{Feed, Group, Tracks},
+    limits::CoverUse,
 };
 
 const SCHEMA: &str = "
@@ -71,6 +72,20 @@ const VERSION_2: &str = "
     PRAGMA user_version = 2;
 ";
 
+/// The feeds that used each cover, also after a use ends (ADR 0161 R-COVER-8 item 7). An earlier
+/// image can open a state with this table, so the schema version does not change. The second
+/// statement adds the uses of a state from an earlier image.
+const EARLIER_USES: &str = "
+    CREATE TABLE IF NOT EXISTS earlier_uses (
+        key TEXT NOT NULL REFERENCES covers(key) ON DELETE CASCADE,
+        feed_group TEXT NOT NULL,
+        guid TEXT NOT NULL,
+        PRIMARY KEY (key, feed_group, guid)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO earlier_uses
+        SELECT c.key, u.feed_group, u.guid FROM uses u JOIN covers c ON c.url = u.url;
+";
+
 /// The SQLite state of the cover runner.
 #[derive(Debug)]
 pub struct State {
@@ -97,6 +112,7 @@ impl State {
             2 => {}
             _ => anyhow::bail!("The SQLite schema version is unsupported. Version {version}."),
         }
+        tx.execute_batch(EARLIER_USES)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -262,7 +278,8 @@ impl State {
     pub(crate) fn covers(&self, feeds: bool) -> Result<Vec<Cover>> {
         let sql = "SELECT c.key, c.url, c.host, c.done, c.etag, c.last_modified, c.validator_url,
                           c.last_answer, c.failures, c.next_try, c.bytes_192, c.bytes_512,
-                          c.original_frames, c.frames_192, c.frames_512, c.rules
+                          c.original_frames, c.frames_192, c.frames_512, c.rules,
+                          max(u.source = 'track')
                    FROM covers c
                    JOIN uses u ON c.url = u.url
                    JOIN feeds f ON u.feed_group = f.feed_group AND u.guid = f.guid
@@ -277,6 +294,7 @@ impl State {
                     url: row.get(1)?,
                     host: row.get(2)?,
                     done: row.get(3)?,
+                    is_track: row.get(16)?,
                     validators: Validators {
                         etag: row.get(4)?,
                         last_modified: row.get(5)?,
@@ -294,6 +312,28 @@ impl State {
                         }),
                         _ => None,
                     },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Gives each cover with the feeds that use it. A cover that no feed uses comes with the feeds
+    /// that used it, because its copies stay on the disk for 30 days (ADR 0161 R-COVER-8 item 7).
+    pub(crate) fn cover_uses(&self) -> Result<Vec<CoverUse>> {
+        let mut statement = self.db.prepare(
+            "SELECT DISTINCT c.key, u.feed_group, u.guid, c.bytes_192, c.bytes_512
+             FROM uses u JOIN covers c ON u.url = c.url
+             UNION ALL
+             SELECT c.key, e.feed_group, e.guid, c.bytes_192, c.bytes_512
+             FROM earlier_uses e JOIN covers c ON e.key = c.key
+             WHERE NOT EXISTS (SELECT 1 FROM uses WHERE uses.url = c.url)",
+        )?;
+        Ok(statement
+            .query_map([], |row| {
+                Ok(CoverUse {
+                    key: row.get(0)?,
+                    feed: (row.get(1)?, row.get(2)?),
+                    bytes: [read_size(row, 3)?, read_size(row, 4)?],
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -387,10 +427,10 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn defer_publish(&self, key: &str, now: i64) -> Result<()> {
+    pub(crate) fn defer_publish(&self, key: &str, next_try: i64) -> Result<()> {
         self.db.execute(
             "UPDATE covers SET next_try = ?2 WHERE key = ?1",
-            params![key, now],
+            params![key, next_try],
         )?;
         Ok(())
     }
@@ -440,6 +480,7 @@ pub(crate) struct Cover {
     pub(crate) url: String,
     pub(crate) host: Option<String>,
     pub(crate) done: bool,
+    pub(crate) is_track: bool,
     pub(crate) validators: Validators,
     pub(crate) last_answer: Option<i64>,
     pub(crate) failures: u32,
@@ -527,6 +568,10 @@ fn add_use(
     tx.execute(
         "INSERT OR IGNORE INTO uses VALUES (?, ?, ?, ?)",
         params![group.name(), guid, url, source],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO earlier_uses VALUES (?, ?, ?)",
+        params![key, group.name(), guid],
     )?;
     tx.execute(
         "UPDATE covers SET unused_days = 0, last_counted_day = NULL

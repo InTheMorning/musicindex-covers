@@ -85,6 +85,8 @@ sqlite3 covers-copy.sqlite "SELECT count(*) FROM covers WHERE done AND lower(CAS
 ```
 
 This command gives the total of the bytes of the copies. The limit is 2 GiB.
+The copies of each feed have a limit of 64 MiB. A shared cover counts for each feed that uses it.
+The runner stops downloads when less than 5 MiB remains before the total limit or the 5 GiB disk space reserve.
 
 ```sh
 sqlite3 covers-copy.sqlite "SELECT sum(bytes_192 + bytes_512) FROM covers"

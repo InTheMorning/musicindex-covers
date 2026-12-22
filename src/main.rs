@@ -228,7 +228,7 @@ fn run_service(once: bool) -> ExitCode {
             format!(" error={:?}", format!("{error:#}"))
         });
         eprintln!(
-            "{} lists_complete={} index_throttled={} track_reads={} downloads={} published={} removed={} issues={}{}",
+            "{} lists_complete={} index_throttled={} track_reads={} downloads={} published={} removed={} skipped_for_time={} skipped_for_feed_limit={} issues={}{}",
             now.to_rfc3339(),
             report.lists_complete,
             report.index_throttled,
@@ -236,6 +236,8 @@ fn run_service(once: bool) -> ExitCode {
             report.downloads,
             report.published,
             report.removed,
+            report.skipped_for_time,
+            report.skipped_for_feed_limit,
             report.issues.len(),
             error,
         );

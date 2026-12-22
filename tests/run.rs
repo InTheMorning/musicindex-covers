@@ -1,7 +1,9 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -44,6 +46,8 @@ impl CoverKeys for Keys {
 struct Downloads {
     calls: Vec<(String, Option<Validators>)>,
     answers: VecDeque<OriginalOutcome>,
+    clock: Rc<Cell<Duration>>,
+    duration: Duration,
 }
 
 impl Originals for Downloads {
@@ -56,6 +60,7 @@ impl Originals for Downloads {
     ) -> OriginalOutcome {
         assert!(!stopped.contains(Url::parse(url).unwrap().host_str().unwrap()));
         self.calls.push((url.into(), validators.cloned()));
+        self.clock.set(self.clock.get() + self.duration);
         let answer = self.answers.pop_front().unwrap_or_else(|| body("new", url));
         if matches!(answer, OriginalOutcome::Body { .. }) {
             fs::write(file, b"original").unwrap();
@@ -69,22 +74,27 @@ impl Originals for Downloads {
 struct Decode {
     outcome: Option<DecodeOutcome>,
     frames: (u32, [u32; 2]),
+    copies: [&'static [u8]; 2],
+    clock: Rc<Cell<Duration>>,
+    duration: Duration,
 }
 
 impl Decoder for Decode {
     fn decode(&self, original: &Path) -> DecodeOutcome {
+        self.clock.set(self.clock.get() + self.duration);
         if let Some(outcome) = &self.outcome {
             return outcome.clone();
         }
         assert!(original.is_file());
         let out = output_dir(original);
         fs::create_dir(&out).unwrap();
-        fs::write(out.join("192.webp"), b"small").unwrap();
-        fs::write(out.join("512.webp"), b"large").unwrap();
+        fs::write(out.join("192.webp"), self.copies[0]).unwrap();
+        fs::write(out.join("512.webp"), self.copies[1]).unwrap();
         let sides = SIDES
             .iter()
             .zip(self.frames.1)
-            .map(|(&side, frames)| SideResult {
+            .zip(self.copies)
+            .map(|((&side, frames), copy)| SideResult {
                 side,
                 kind: if frames == 1 {
                     Kind::Still
@@ -92,7 +102,7 @@ impl Decoder for Decode {
                     Kind::Animated
                 },
                 frames,
-                bytes: 5,
+                bytes: copy.len() as u64,
             })
             .collect();
         DecodeOutcome::Done {
@@ -111,6 +121,7 @@ struct Fixture {
     keys: Keys,
     downloads: Downloads,
     decode: Decode,
+    clock: Rc<Cell<Duration>>,
 }
 
 impl Fixture {
@@ -124,17 +135,25 @@ impl Fixture {
         options.index_pause = Duration::ZERO;
         options.index_retry_pause = Duration::ZERO;
         options.original_pause = Duration::ZERO;
+        let clock = Rc::new(Cell::new(Duration::ZERO));
         Self {
             db_file: db_file.clone(),
             out: dir.path().join("art"),
             state: State::open(&db_file).unwrap(),
             options,
             keys: Keys::default(),
-            downloads: Downloads::default(),
+            downloads: Downloads {
+                clock: Rc::clone(&clock),
+                ..Downloads::default()
+            },
             decode: Decode {
                 outcome: None,
                 frames: (1, [1, 1]),
+                copies: [b"small", b"large"],
+                clock: Rc::clone(&clock),
+                duration: Duration::ZERO,
             },
+            clock,
             _dir: dir,
         }
     }
@@ -149,6 +168,7 @@ impl Fixture {
         mut index: impl FnMut(&Url) -> Reply,
         free: impl FnMut(&Path) -> std::io::Result<u64>,
     ) -> RunReport {
+        self.clock.set(Duration::ZERO);
         run(
             RunInputs {
                 keys: &self.keys,
@@ -157,8 +177,7 @@ impl Fixture {
                 state: &mut self.state,
                 copies_dir: &self.out,
                 now,
-                // The clock of a test does not move during a run.
-                elapsed: &|| Duration::ZERO,
+                elapsed: &|| self.clock.get(),
                 options: &self.options,
             },
             |url| index(url).map(|value| serde_json::to_vec(&value).unwrap()),
@@ -537,37 +556,494 @@ fn interrupted_publication_reuses_no_validators_and_cleans_temporary_files() {
 #[test]
 fn disk_limits_prevent_publication_and_still_allow_removal() {
     let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
     let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
     fixture.options.max_copy_bytes = 0;
     let report = fixture.run(monday(), index);
     assert_good(&report);
     assert_eq!(report.disk_limit, Some(DiskLimit::CopyBytes));
     assert!(!fixture.copies(A).join("192.webp").exists());
+    assert_eq!(report.downloads, 0);
+    assert_eq!(fixture.run(monday(), index).downloads, 0);
 
     fixture.options.max_copy_bytes = 10;
     fixture.options.min_free_bytes = 50;
-    let report = fixture.run_with_disk(monday(), index, |_| Ok(49));
+    let report = fixture.run_with_disk(monday(), index, |_| Ok(59));
     assert_good(&report);
     assert_eq!(report.disk_limit, Some(DiskLimit::FreeSpace));
     assert_eq!(report.published, 0);
+    assert_eq!(report.downloads, 0);
+    assert_eq!(
+        fixture.run_with_disk(monday(), index, |_| Ok(59)).downloads,
+        0
+    );
+    assert!(fixture.downloads.calls.is_empty());
     let mut checks = 0;
     let report = fixture.run_with_disk(monday(), index, |_| {
         checks += 1;
         Ok(100)
     });
     assert_good(&report);
-    assert_eq!((report.published, checks), (1, 2));
+    assert_eq!((report.published, checks), (1, 4));
+
+    let next_week = monday() + TimeDelta::weeks(1);
+    let report = fixture.run(next_week, index);
+    assert_good(&report);
+    assert_eq!(report.disk_limit, Some(DiskLimit::CopyBytes));
+    assert_eq!(report.downloads, 0);
 
     fixture
         .db()
         .execute("UPDATE covers SET unused_days = 29", [])
         .unwrap();
     let index = |url: &Url| list(url, vec![feed("two", 1, 0, Some(B))]);
-    let report = fixture.run(monday() + TimeDelta::days(1), index);
+    let report = fixture.run(next_week + TimeDelta::days(1), index);
     assert_good(&report);
     assert_eq!(report.disk_limit, Some(DiskLimit::CopyBytes));
     assert_eq!(report.removed, 1);
     assert!(!fixture.copies(A).exists());
+}
+
+fn tracks(images: &[&str]) -> Reply {
+    let tracks = images
+        .iter()
+        .map(|image| json!({"track_image_url": image}))
+        .collect();
+    Ok(track_page(1, tracks, None))
+}
+
+fn feed_bytes(fixture: &Fixture, guid: &str) -> i64 {
+    fixture
+        .db()
+        .query_row(
+            "SELECT sum(bytes_192 + bytes_512) FROM covers
+             WHERE url IN (SELECT url FROM uses WHERE feed_group = 'music' AND guid = ?)",
+            [guid],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_newer_feed_cannot_use_the_disk_allowance_of_another_feed() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 10;
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A, B]),
+        "/v1/feeds/two" => tracks(&[C]),
+        _ => list(url, vec![feed("one", 2, 2, None), feed("two", 1, 1, None)]),
+    });
+    assert_good(&report);
+    assert_eq!(report.skipped_for_feed_limit, 1);
+    assert_eq!(
+        fixture.downloads.calls,
+        [(A.into(), None), (C.into(), None)]
+    );
+    assert_eq!(feed_bytes(&fixture, "one"), 10);
+    assert!(fixture.copies(C).join("512.webp").is_file());
+}
+
+#[test]
+fn a_shared_cover_can_use_the_disk_allowance_of_either_feed() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 10;
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A, B]),
+        "/podcast/v1/feeds/one" => tracks(&[B]),
+        "/podcast/v1/feeds/recent" => Ok(page(vec![feed("one", 1, 1, None)], None)),
+        _ => list(url, vec![feed("one", 2, 2, Some(A))]),
+    });
+    assert_good(&report);
+    assert_eq!(report.published, 2);
+    assert_eq!(report.skipped_for_feed_limit, 0);
+    assert_eq!(feed_bytes(&fixture, "one"), 20);
+}
+
+#[test]
+fn a_track_read_can_give_a_skipped_feed_cover_space() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 10;
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A]),
+        _ => list(url, vec![feed("one", 1, 1, Some(A))]),
+    });
+    assert_good(&report);
+    assert_eq!(report.published, 1);
+
+    let report = fixture.run(monday() + TimeDelta::days(1), |url| match url.path() {
+        "/v1/feeds/two" => tracks(&[B]),
+        _ => list(
+            url,
+            vec![feed("one", 1, 1, Some(B)), feed("two", 1, 1, None)],
+        ),
+    });
+    assert_good(&report);
+    assert_eq!(report.skipped_for_feed_limit, 1);
+    assert_eq!(
+        fixture.downloads.calls,
+        [(A.into(), None), (B.into(), None)]
+    );
+    assert!(fixture.copies(B).join("512.webp").is_file());
+}
+
+#[test]
+fn a_feed_that_replaces_its_covers_stays_in_its_limit_until_the_removal() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 10;
+    let index = |cover: &'static str| {
+        move |url: &Url| {
+            list(
+                url,
+                vec![feed("one", 2, 0, Some(cover)), feed("two", 1, 0, Some(C))],
+            )
+        }
+    };
+    assert_good(&fixture.run(monday(), index(A)));
+    // A state from an earlier image has no table for the earlier uses.
+    fixture
+        .db()
+        .execute_batch("DROP TABLE earlier_uses")
+        .unwrap();
+    fixture.state = State::open(&fixture.db_file).unwrap();
+
+    let report = fixture.run(monday() + TimeDelta::days(1), index(B));
+    assert_good(&report);
+    // The weekly check of C can be due, so the test examines only B.
+    assert!(fixture.downloads.calls.iter().all(|(url, _)| url != B));
+    assert_eq!(report.skipped_for_feed_limit, 1);
+    fixture
+        .db()
+        .execute("UPDATE covers SET unused_days = 29 WHERE url = ?", [A])
+        .unwrap();
+    assert_eq!(
+        fixture.run(monday() + TimeDelta::days(2), index(B)).removed,
+        1
+    );
+    let report = fixture.run(monday() + TimeDelta::days(3), index(B));
+    assert_good(&report);
+    assert_eq!(report.published, 1);
+}
+
+#[test]
+fn a_shared_cover_uses_the_disk_allowance_of_each_feed() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 10;
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[B]),
+        "/v1/feeds/two" => tracks(&[C]),
+        _ => list(
+            url,
+            vec![feed("one", 2, 1, Some(A)), feed("two", 1, 1, Some(A))],
+        ),
+    });
+    assert_good(&report);
+    assert_eq!(fixture.downloads.calls, [(A.into(), None)]);
+    assert_eq!(report.skipped_for_feed_limit, 2);
+}
+
+#[test]
+fn a_done_cover_with_no_files_needs_space_of_its_feed() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    let index = |url: &Url| match url.path() {
+        "/v1/feeds/one" => tracks(&[B]),
+        _ => list(url, vec![feed("one", 1, 1, Some(A))]),
+    };
+    assert_good(&fixture.run(monday(), index));
+    fs::remove_dir_all(fixture.copies(A)).unwrap();
+    fixture.options.max_feed_bytes = 15;
+    fixture.downloads.calls.clear();
+    let report = fixture.run(monday() + TimeDelta::weeks(1), index);
+    assert_good(&report);
+    assert!(fixture.downloads.calls.iter().all(|(url, _)| url == B));
+    assert_eq!(report.skipped_for_feed_limit, 1);
+}
+
+#[test]
+fn a_304_with_no_condition_is_a_failure_with_a_delay() {
+    let mut fixture = Fixture::new();
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_good(&fixture.run(monday(), index));
+    fixture
+        .db()
+        .execute(
+            "UPDATE covers SET rules = 1, original_frames = 4, frames_192 = 4, frames_512 = 1",
+            [],
+        )
+        .unwrap();
+    fixture.downloads.answers = [OriginalOutcome::NotModified].into();
+    let report = fixture.run(monday() + TimeDelta::hours(1), index);
+    assert_eq!((report.downloads, report.issues.len()), (1, 1));
+    assert_eq!(fixture.downloads.calls[1], (A.into(), None));
+    assert_eq!(
+        fixture.run(monday() + TimeDelta::hours(2), index).downloads,
+        0
+    );
+    assert!(fixture.copies(A).join("512.webp").is_file());
+}
+
+#[test]
+fn a_replacement_pair_counts_only_its_increase_for_the_total_and_feed_limits() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_copy_bytes = 24;
+    fixture.options.max_feed_bytes = 15;
+    let index = |url: &Url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A]),
+        _ => list(url, vec![feed("one", 1, 1, Some(A))]),
+    };
+    assert_good(&fixture.run(monday(), index));
+    fixture.decode.copies = [b"1234567", b"12345678"];
+    let report = fixture.run(monday() + TimeDelta::weeks(1), index);
+    assert_good(&report);
+    assert_eq!(report.published, 1);
+    assert_eq!(report.skipped_for_feed_limit, 0);
+    assert_eq!(feed_bytes(&fixture, "one"), 15);
+}
+
+#[test]
+fn a_feed_limit_refuses_a_larger_pair_and_keeps_the_earlier_copies() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_feed_bytes = 12;
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_good(&fixture.run(monday(), index));
+    fixture.decode.copies = [b"larger", b"largest"];
+    let now = monday() + TimeDelta::weeks(1);
+    let report = fixture.run(now, index);
+    assert_good(&report);
+    assert_eq!(report.skipped_for_feed_limit, 1);
+    assert_eq!(report.published, 0);
+    assert_eq!(
+        fs::read(fixture.copies(A).join("192.webp")).unwrap(),
+        b"small"
+    );
+    assert_eq!(
+        fs::read(fixture.copies(A).join("512.webp")).unwrap(),
+        b"large"
+    );
+    assert_eq!(
+        fixture
+            .db()
+            .query_row("SELECT done, next_try FROM covers", [], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap(),
+        (true, now.timestamp() + 7 * DAY),
+    );
+    assert_eq!(fixture.run(now + TimeDelta::days(6), index).downloads, 0);
+}
+
+#[test]
+fn a_pair_over_the_total_limit_delays_the_retry_and_stops_downloads() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.max_copy_bytes = 12;
+    fixture.decode.copies = [b"larger", b"largest"];
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[C]),
+        _ => list(
+            url,
+            vec![feed("one", 2, 1, Some(A)), feed("two", 1, 0, Some(B))],
+        ),
+    });
+    assert_good(&report);
+    assert_eq!(report.disk_limit, Some(DiskLimit::CopyBytes));
+    assert_eq!(fixture.downloads.calls, [(A.into(), None)]);
+    assert_eq!(report.track_reads, 1);
+    assert!(!fixture.copies(A).exists());
+    assert_eq!(
+        fixture
+            .db()
+            .query_row("SELECT next_try FROM covers WHERE url = ?", [A], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+        monday().timestamp() + DAY,
+    );
+}
+
+#[test]
+fn the_reserve_can_stop_the_second_copy_and_delay_an_unconditional_retry() {
+    let mut fixture = Fixture::new();
+    fixture.options.max_pair_bytes = 10;
+    fixture.options.min_free_bytes = 20;
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_good(&fixture.run(monday(), index));
+    fixture.decode.copies = [b"longer", b"second"];
+    let now = monday() + TimeDelta::weeks(1);
+    let mut space = [40, 40, 40, 20].into_iter();
+    let report = fixture.run_with_disk(now, index, |_| Ok(space.next().unwrap()));
+    assert_good(&report);
+    assert_eq!(report.disk_limit, Some(DiskLimit::FreeSpace));
+    assert_eq!(
+        fs::read(fixture.copies(A).join("192.webp")).unwrap(),
+        b"longer"
+    );
+    assert_eq!(
+        fs::read(fixture.copies(A).join("512.webp")).unwrap(),
+        b"large"
+    );
+    assert_eq!(feed_bytes(&fixture, "one"), 11);
+    assert_eq!(fixture.run(now, index).downloads, 0);
+    assert_eq!(fixture.run(now + TimeDelta::days(1), index).published, 1);
+    assert_eq!(fixture.downloads.calls[2], (A.into(), None));
+}
+
+#[test]
+fn each_step_stops_at_its_time_limit_and_removal_follows() {
+    const D: &str = "https://two.example/other";
+    const OLD: &str = "https://two.example/old";
+    const FIRST_TRACK: &str = "https://two.example/track/one";
+    const NEXT_TRACK: &str = "https://two.example/track/two";
+    let mut fixture = rule_fixture(&[A, B, C, D, OLD, FIRST_TRACK, NEXT_TRACK]);
+    let earlier = |url: &Url| {
+        list(
+            url,
+            vec![
+                feed("check-one", 3, 0, Some(C)),
+                feed("check-two", 2, 0, Some(D)),
+                feed("old", 1, 0, Some(OLD)),
+            ],
+        )
+    };
+    let now = monday() + TimeDelta::weeks(1);
+    assert_good(&fixture.run(monday(), earlier));
+    fixture
+        .db()
+        .execute("UPDATE covers SET unused_days = 29 WHERE url = ?", [OLD])
+        .unwrap();
+    let index = |url: &Url| match url.path() {
+        "/v1/feeds/new-one" => tracks(&[FIRST_TRACK, NEXT_TRACK]),
+        _ => list(
+            url,
+            vec![
+                feed("new-one", 5, 2, Some(A)),
+                feed("new-two", 4, 0, Some(B)),
+                feed("check-one", 3, 0, Some(C)),
+                feed("check-two", 2, 0, Some(D)),
+            ],
+        ),
+    };
+    fixture.downloads.calls.clear();
+    fixture.downloads.duration = Duration::from_secs(1);
+    fixture.options.new_feed_covers_time = Duration::from_secs(1);
+    fixture.options.new_track_covers_time = Duration::from_secs(1);
+    fixture.options.check_time = Duration::from_secs(1);
+    let report = fixture.run(now, index);
+    assert_good(&report);
+    let calls: Vec<_> = fixture
+        .downloads
+        .calls
+        .iter()
+        .map(|(url, _)| url.as_str())
+        .collect();
+    assert_eq!(calls, [A, FIRST_TRACK, C]);
+    assert_eq!(report.skipped_for_time, 3);
+    assert_eq!(report.removed, 1);
+    assert!(!fixture.copies(OLD).exists());
+    for (url, done, last_answer) in [
+        (B, false, None),
+        (NEXT_TRACK, false, None),
+        (D, true, Some(monday().timestamp())),
+    ] {
+        let actual = fixture
+            .db()
+            .query_row(
+                "SELECT done, last_answer, next_try, decode_attempt FROM covers WHERE url = ?",
+                [url],
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(actual, (done, last_answer, None, last_answer));
+    }
+
+    fixture.downloads.calls.clear();
+    let report = fixture.run(now + TimeDelta::hours(1), index);
+    assert_good(&report);
+    let calls: Vec<_> = fixture
+        .downloads
+        .calls
+        .iter()
+        .map(|(url, _)| url.as_str())
+        .collect();
+    assert_eq!(calls, [B, NEXT_TRACK, D]);
+}
+
+#[test]
+fn a_feed_time_limit_applies_again_after_the_track_read() {
+    let mut fixture = Fixture::new();
+    fixture.options.feed_time = Duration::from_secs(2);
+    fixture.downloads.duration = Duration::from_secs(1);
+    fixture.decode.duration = Duration::from_secs(1);
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A, B]),
+        "/v1/feeds/two" => tracks(&[C]),
+        _ => list(
+            url,
+            vec![feed("one", 2, 2, Some(A)), feed("two", 1, 1, None)],
+        ),
+    });
+    assert_good(&report);
+    assert_eq!(report.skipped_for_time, 1);
+    assert_eq!(
+        fixture.downloads.calls,
+        [(A.into(), None), (C.into(), None)]
+    );
+    assert!(!fixture.copies(B).exists());
+}
+
+#[test]
+fn a_shared_cover_can_use_the_time_allowance_of_either_feed() {
+    let mut fixture = Fixture::new();
+    fixture.options.feed_time = Duration::from_secs(1);
+    fixture.downloads.duration = Duration::from_secs(1);
+    let report = fixture.run(monday(), |url| match url.path() {
+        "/v1/feeds/one" => tracks(&[A, B]),
+        "/v1/feeds/two" => tracks(&[B, C]),
+        _ => list(
+            url,
+            vec![feed("one", 2, 2, Some(A)), feed("two", 1, 2, None)],
+        ),
+    });
+    assert_good(&report);
+    assert_eq!(report.skipped_for_time, 1);
+    assert_eq!(
+        fixture.downloads.calls,
+        [(A.into(), None), (B.into(), None)]
+    );
+    assert!(!fixture.copies(C).exists());
+}
+
+#[test]
+fn a_version_two_state_opens_without_a_schema_change() {
+    let mut fixture = Fixture::new();
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_good(&fixture.run(monday(), index));
+    let db = fixture.db();
+    let version = |name| {
+        db.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(version("user_version"), 2);
+    let schema = version("schema_version");
+    fixture.state = State::open(&fixture.db_file).unwrap();
+    assert_good(&fixture.run(monday(), index));
+    assert_eq!(version("user_version"), 2);
+    assert_eq!(version("schema_version"), schema);
+    assert_eq!(feed_bytes(&fixture, "one"), 10);
 }
 
 #[test]
