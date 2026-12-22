@@ -4,7 +4,7 @@
 //! frame in memory at a time.
 
 use std::fs::File;
-use std::io::{BufReader, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,8 +91,10 @@ pub struct Decoded {
 /// Why a decode gave no copy.
 #[derive(Debug)]
 pub enum DecodeError {
-    /// The original goes over a limit, has an unknown format or has bad data.
+    /// The original goes over a limit or has bad data.
     Refused(String),
+    /// The decoder does not read the format of the original (R-COVER-2 item 10).
+    Unsupported(String),
     /// A fault that is not a property of the original, for example a read error.
     Failed(String),
 }
@@ -274,6 +276,90 @@ fn reader_at_start(input: &File) -> Result<BufReader<File>, DecodeError> {
     Ok(BufReader::new(file))
 }
 
+/// The end byte of a GIF file.
+const GIF_END: &[u8] = b";";
+/// The last chunk of a PNG file.
+const PNG_END: &[u8] = b"\0\0\0\0IEND\xaeB`\x82";
+
+/// An original with the end of its format after the last byte of the file.
+///
+/// Some files have all their frames but no end. The decoder does not read the added end when
+/// the file has its own end. A file that stops in its image data is still bad data.
+struct Original {
+    file: BufReader<File>,
+    file_len: u64,
+    end: &'static [u8],
+    position: u64,
+}
+
+impl Original {
+    fn open(input: &File, format: ImageFormat) -> Result<Self, DecodeError> {
+        let mut file = reader_at_start(input)?;
+        let file_len = file
+            .seek(SeekFrom::End(0))
+            .and_then(|len| file.rewind().map(|()| len))
+            .map_err(|error| {
+                DecodeError::Failed(format!(
+                    "The decoder could not get the size of the original. {error}"
+                ))
+            })?;
+        let end = match format {
+            ImageFormat::Gif => GIF_END,
+            ImageFormat::Png => PNG_END,
+            _ => &[],
+        };
+        Ok(Self {
+            file,
+            file_len,
+            end,
+            position: 0,
+        })
+    }
+}
+
+impl BufRead for Original {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.position < self.file_len {
+            return self.file.fill_buf();
+        }
+        let offset = usize::try_from(self.position - self.file_len).unwrap_or(usize::MAX);
+        Ok(self.end.get(offset..).unwrap_or_default())
+    }
+
+    fn consume(&mut self, count: usize) {
+        if self.position < self.file_len {
+            self.file.consume(count);
+        }
+        self.position += count as u64;
+    }
+}
+
+impl Read for Original {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut available = self.fill_buf()?;
+        let count = available.read(out)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl Seek for Original {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let position = match target {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => {
+                (self.file_len + self.end.len() as u64).checked_add_signed(offset)
+            }
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.file
+            .seek(SeekFrom::Start(position.min(self.file_len)))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
 fn detect_format(input: &File) -> Result<ImageFormat, DecodeError> {
     let reader = ImageReader::new(reader_at_start(input)?)
         .with_guessed_format()
@@ -284,10 +370,12 @@ fn detect_format(input: &File) -> Result<ImageFormat, DecodeError> {
         Some(
             format @ (ImageFormat::Gif | ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
         ) => Ok(format),
-        Some(other) => Err(DecodeError::Refused(format!(
+        Some(other) => Err(DecodeError::Unsupported(format!(
             "the format {other:?} is not supported"
         ))),
-        None => Err(DecodeError::Refused("the format is not known".to_owned())),
+        None => Err(DecodeError::Unsupported(
+            "the format is not known".to_owned(),
+        )),
     }
 }
 
@@ -305,7 +393,7 @@ fn open_anim(
     format: ImageFormat,
     options: &DecodeOptions,
 ) -> Result<Option<Anim>, DecodeError> {
-    let reader = reader_at_start(input)?;
+    let reader = Original::open(input, format)?;
     let limits = limits(options);
     match format {
         ImageFormat::Gif => {
@@ -586,7 +674,7 @@ fn still(
     format: ImageFormat,
     options: &DecodeOptions,
 ) -> Result<Decoded, DecodeError> {
-    let mut reader = ImageReader::with_format(reader_at_start(input)?, format);
+    let mut reader = ImageReader::with_format(Original::open(input, format)?, format);
     reader.limits(limits(options));
     let mut decoder = reader.into_decoder().map_err(|e| refuse(&e))?;
     let (width, height) = decoder.dimensions();

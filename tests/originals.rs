@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use musicindex_covers::{
@@ -168,6 +168,20 @@ fn a_redirect_to_another_url_sends_no_validators_to_that_url() {
     assert_eq!(requests[1].url.path(), "/end");
     assert_conditions(&requests[0]);
     assert_no_conditions(&requests[1]);
+}
+
+#[test]
+fn the_next_hop_starts_500_ms_after_a_redirect() {
+    let server = Server::start();
+    server.respond(
+        "/start",
+        ResponseTemplate::new(302).insert_header("Location", "/end"),
+    );
+    server.respond("/end", cover_response());
+    let started = Instant::now();
+    server.download(&server.url("/start"), None);
+    assert_eq!(server.requests().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(500));
 }
 
 #[test]

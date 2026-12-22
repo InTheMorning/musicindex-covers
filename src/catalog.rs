@@ -96,14 +96,28 @@ impl<F: FnMut(&Url) -> Result<Vec<u8>, GuardError>> Catalog<F> {
         for group in [Group::Music, Group::Podcast] {
             let mut path = group.path();
             path.push("recent");
-            let result = self.pages(&path, ("medium", "all"), |items: Vec<Feed>| {
-                for feed in items {
+            let mut bad = 0_usize;
+            let result = self.pages(&path, ("medium", "all"), |items: Vec<serde_json::Value>| {
+                for item in items {
+                    // One bad record must not stop the other feeds of the group.
+                    let Ok(feed) = serde_json::from_value::<Feed>(item) else {
+                        bad += 1;
+                        continue;
+                    };
                     if seen.insert((group, feed.feed_guid.clone())) {
                         feeds.push((group, feed));
                     }
                 }
                 Ok(())
             });
+            if bad > 0 {
+                // The run does not know these feeds, so it removes no use (R-COVER-7 item 2).
+                report.lists_complete = false;
+                report.issues.push(format!(
+                    "The {} feed list has bad records. Count: {bad}.",
+                    group.name()
+                ));
+            }
             if let Err(error) = result {
                 report.lists_complete = false;
                 report.index_throttled = error.is_throttled();
@@ -180,5 +194,24 @@ impl<F: FnMut(&Url) -> Result<Vec<u8>, GuardError>> Catalog<F> {
                 return Err(IndexError::failed("The index did not give a new cursor."));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_guid_spreads_the_track_reads_over_23_to_30_days() {
+        for group in [Group::Music, Group::Podcast] {
+            let days: BTreeSet<_> = (0..200)
+                .map(|n| interval(group, &format!("feed-{n}")).num_days())
+                .collect();
+            assert_eq!(days, (23..=30).collect());
+        }
+        assert_eq!(
+            interval(Group::Music, "feed-1"),
+            interval(Group::Music, "feed-1")
+        );
     }
 }

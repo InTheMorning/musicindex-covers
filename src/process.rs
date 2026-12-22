@@ -63,6 +63,9 @@ pub enum Report {
     Refused {
         reason: String,
     },
+    Unsupported {
+        reason: String,
+    },
 }
 
 /// The result of one decode process.
@@ -76,6 +79,8 @@ pub enum DecodeOutcome {
     },
     /// The original goes over a limit or is not readable. No copy exists.
     Refused(String),
+    /// The decoder does not read the format of the original. No copy exists.
+    Unsupported(String),
     /// The process stopped with no report: memory limit, panic, signal or time limit.
     Stopped(String),
 }
@@ -212,6 +217,7 @@ fn spawn_and_wait(
             sides,
         },
         (Some(2), Some(Report::Refused { reason })) => DecodeOutcome::Refused(reason),
+        (Some(2), Some(Report::Unsupported { reason })) => DecodeOutcome::Unsupported(reason),
         _ => {
             let tail = String::from_utf8_lossy(&stderr);
             let tail = tail.trim();

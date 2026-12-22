@@ -248,6 +248,10 @@ fn run_decode_command(args: &Args) -> ExitCode {
             print_report(&Report::Refused { reason });
             ExitCode::from(2)
         }
+        Err(DecodeError::Unsupported(reason)) => {
+            print_report(&Report::Unsupported { reason });
+            ExitCode::from(2)
+        }
         Err(DecodeError::Failed(message)) => {
             eprintln!("{message}");
             ExitCode::from(1)

@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1403,4 +1403,142 @@ fn row_with_no_frame_values_is_due_one_time_only_for_a_gif_path() {
     assert_eq!(frame_values(&fixture, PNG), [None; 4]);
     assert_good(&fixture.run(monday() + TimeDelta::hours(2), index));
     assert_eq!(fixture.downloads.calls.len(), 3);
+}
+
+#[test]
+fn each_list_request_asks_for_all_mediums() {
+    let mut fixture = Fixture::new();
+    let mut requests = Vec::new();
+    assert_good(&fixture.run(monday(), |url| {
+        let medium = url.query_pairs().find(|(name, _)| name == "medium");
+        requests.push((url.path().to_owned(), medium.unwrap().1.into_owned()));
+        let next = (requests.len() == 1).then_some("next");
+        Ok(page(Vec::<Value>::new(), next))
+    }));
+    assert_eq!(
+        requests,
+        [
+            "/v1/feeds/recent",
+            "/v1/feeds/recent",
+            "/podcast/v1/feeds/recent"
+        ]
+        .map(|path| (path.to_owned(), "all".to_owned()))
+    );
+}
+
+#[test]
+fn a_bad_list_record_keeps_the_other_feeds_and_removes_no_use() {
+    let mut fixture = Fixture::new();
+    let both = |url: &Url| {
+        list(
+            url,
+            vec![feed("one", 2, 0, Some(A)), feed("two", 1, 0, Some(B))],
+        )
+    };
+    assert_good(&fixture.run(monday(), both));
+
+    let mut bad = feed("one", 2, 0, Some(A));
+    bad["updated_at"] = Value::Null;
+    let report = fixture.run(monday() + TimeDelta::minutes(30), |url| {
+        list(url, vec![bad.clone(), feed("three", 3, 0, Some(C))])
+    });
+    assert_good(&report);
+    assert!(!report.lists_complete);
+    assert_eq!(report.issues.len(), 1, "{report:?}");
+    assert_eq!(report.published, 1, "the good record gets its copy");
+    let uses: u32 = fixture
+        .db()
+        .query_row("SELECT count(*) FROM uses", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(uses, 3);
+}
+
+#[test]
+fn an_unsupported_original_downloads_again_only_after_a_change() {
+    let mut fixture = Fixture::new();
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    let first = Validators {
+        etag: Some("new".into()),
+        last_modified: Some("date".into()),
+        url: Some(A.into()),
+    };
+    fixture.decode.outcome = Some(DecodeOutcome::Unsupported("AVIF".into()));
+    assert_good(&fixture.run(monday(), index));
+    fixture
+        .downloads
+        .answers
+        .push_back(OriginalOutcome::NotModified);
+    let report = fixture.run(monday() + TimeDelta::days(1), index);
+    assert_good(&report);
+    // The 304 is the last request. A request with no condition would download the file again.
+    assert_eq!(
+        fixture.downloads.calls,
+        [(A.into(), None), (A.into(), Some(first.clone()))]
+    );
+    assert_eq!(report.issues.len(), 1, "{report:?}");
+    assert_good(&fixture.run(monday() + TimeDelta::days(2), index));
+    assert_eq!(fixture.downloads.calls.len(), 2, "the delay doubles");
+
+    fixture.decode.outcome = None;
+    fixture.downloads.answers.push_back(body("png", A));
+    let report = fixture.run(monday() + TimeDelta::days(3), index);
+    assert_good(&report);
+    assert_eq!(fixture.downloads.calls[2], (A.into(), Some(first)));
+    assert_eq!(report.published, 1);
+    let count = |sql: &str| {
+        fixture
+            .db()
+            .query_row(sql, [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(count("SELECT count(*) FROM unsupported"), 0);
+}
+
+#[test]
+fn a_new_runner_version_downloads_an_unsupported_original_again() {
+    let mut fixture = Fixture::new();
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    fixture.decode.outcome = Some(DecodeOutcome::Unsupported("AVIF".into()));
+    assert_good(&fixture.run(monday(), index));
+    fixture
+        .db()
+        .execute("UPDATE unsupported SET runner = 'earlier'", [])
+        .unwrap();
+    assert_good(&fixture.run(monday() + TimeDelta::days(1), index));
+    assert_eq!(fixture.downloads.calls[1], (A.into(), None));
+}
+
+#[test]
+fn the_production_pauses_have_the_values_of_the_rules() {
+    let options = RunOptions::default();
+    assert_eq!(options.index_pause, Duration::from_millis(500));
+    assert_eq!(options.index_retry_pause, Duration::from_secs(30));
+    assert_eq!(options.original_pause, Duration::from_millis(500));
+}
+
+#[test]
+fn a_run_waits_after_each_answer_and_before_an_index_retry() {
+    let pause = Duration::from_millis(50);
+    let retry = Duration::from_millis(300);
+    let mut fixture = Fixture::new();
+    fixture.options.index_pause = pause;
+    fixture.options.index_retry_pause = retry;
+    fixture.options.original_pause = pause;
+    let mut requests = Vec::new();
+    let started = Instant::now();
+    assert_good(&fixture.run(monday(), |url| {
+        requests.push(Instant::now());
+        if requests.len() == 1 {
+            return Err(GuardError::Status(503));
+        }
+        list(
+            url,
+            vec![feed("one", 2, 0, Some(A)), feed("two", 1, 0, Some(C))],
+        )
+    }));
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1] - requests[0] >= pause + retry);
+    assert!(requests[2] - requests[1] >= pause);
+    assert_eq!(fixture.downloads.calls.len(), 2);
+    assert!(started.elapsed() >= retry + pause * 5);
 }

@@ -737,11 +737,24 @@ fn too_many_pixels_is_refused() {
 #[test]
 fn unknown_format_and_bad_data_are_refused() {
     let dir = TempDir::new("bad");
-    let path = dir.file("a.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>");
-    assert!(matches!(
-        run(&path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT),
-        DecodeOutcome::Refused(_)
-    ));
+    for (name, bytes) in [
+        (
+            "a.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>".as_slice(),
+        ),
+        ("a.avif", b"\0\0\0\x20ftypavif\0\0\0\0avifmif1miafMA1B"),
+    ] {
+        let outcome = run(
+            &dir.file(name, bytes),
+            DEFAULT_MAX_ADDRESS_SPACE,
+            DEFAULT_MAX_PIXELS,
+            LIMIT,
+        );
+        assert!(
+            matches!(outcome, DecodeOutcome::Unsupported(_)),
+            "{outcome:?}"
+        );
+    }
     let mut cut = png_bytes(&red_blue(200, 200), None);
     cut.truncate(cut.len() / 2);
     let path = dir.file("cut.png", &cut);
@@ -749,6 +762,122 @@ fn unknown_format_and_bad_data_are_refused() {
         run(&path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT),
         DecodeOutcome::Refused(_)
     ));
+}
+
+/// A PNG with a correct data chunk that holds only the first half of the image data, and with no
+/// end. A file has this form when it stops between two data chunks.
+fn png_with_half_of_its_data(png: &[u8]) -> Vec<u8> {
+    let (start, _) = png_chunks(png)
+        .into_iter()
+        .find(|(_, name)| name == b"IDAT")
+        .unwrap();
+    let size = u32::from_be_bytes(png[start..start + 4].try_into().unwrap()) / 2;
+    let content = &png[start + 4..start + 8 + size as usize];
+    let mut crc = u32::MAX;
+    for byte in content {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 * (crc & 1));
+        }
+    }
+    let mut out = png[..start].to_vec();
+    out.extend(size.to_be_bytes());
+    out.extend(content);
+    out.extend((!crc).to_be_bytes());
+    out
+}
+
+/// The start of each chunk of a PNG file with its type.
+fn png_chunks(png: &[u8]) -> Vec<(usize, [u8; 4])> {
+    let mut chunks = Vec::new();
+    let mut start = 8;
+    while start < png.len() {
+        let size = u32::from_be_bytes(png[start..start + 4].try_into().unwrap()) as usize;
+        chunks.push((start, png[start + 4..start + 8].try_into().unwrap()));
+        start += size + 12;
+    }
+    chunks
+}
+
+#[test]
+fn a_file_with_no_end_gives_the_same_copies() {
+    let dir = TempDir::new("no-end");
+    let frames = small_frames(3, 64);
+    for (name, bytes, end) in [
+        ("a.gif", gif_bytes(&frames, Repeat::Infinite), 1),
+        ("still.png", png_bytes(&red_blue(200, 100), None), 12),
+        ("a.png", apng_bytes(&frames, 0), 12),
+    ] {
+        let complete = decode(&dir.file(name, &bytes));
+        let cut = decode(&dir.file(name, &bytes[..bytes.len() - end]));
+        assert_eq!(cut, complete, "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_stops_in_its_image_data_is_refused() {
+    let dir = TempDir::new("cut");
+    let frames = small_frames(3, 64);
+    let gif = gif_bytes(&frames, Repeat::Infinite);
+    let png = png_bytes(&red_blue(200, 200), None);
+    let half = png_with_half_of_its_data(&png);
+    let apng = apng_bytes(&frames, 0);
+    let last_frame = png_chunks(&apng)
+        .into_iter()
+        .rfind(|(_, name)| name == b"fcTL")
+        .unwrap();
+    for (name, bytes) in [
+        ("a.gif", &gif[..gif.len() - 4]),
+        ("in-chunk.png", &png[..png.len() / 2]),
+        ("between-chunks.png", &half),
+        ("a.png", &apng[..last_frame.0]),
+    ] {
+        let outcome = run(
+            &dir.file(name, bytes),
+            DEFAULT_MAX_ADDRESS_SPACE,
+            DEFAULT_MAX_PIXELS,
+            LIMIT,
+        );
+        assert!(
+            matches!(outcome, DecodeOutcome::Refused(_)),
+            "{name}: {outcome:?}"
+        );
+    }
+}
+
+/// A gray progressive JPEG with three full-size components and only a DC scan. The decoder keeps
+/// the coefficients of the full image for each progressive JPEG.
+fn progressive_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut jpeg = vec![0xff, 0xd8];
+    jpeg.extend([0xff, 0xdb, 0, 67, 0]);
+    jpeg.extend([1; 64]);
+    jpeg.extend([0xff, 0xc2, 0, 17, 8]);
+    jpeg.extend(height.to_be_bytes());
+    jpeg.extend(width.to_be_bytes());
+    jpeg.extend([3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    // One Huffman code: the bit 0 is a DC difference of 0.
+    jpeg.extend([0xff, 0xc4, 0, 20, 0, 1]);
+    jpeg.extend([0; 16]);
+    jpeg.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 0, 0]);
+    let blocks = usize::from(width).div_ceil(8) * usize::from(height).div_ceil(8);
+    jpeg.resize(jpeg.len() + (blocks * 3).div_ceil(8), 0);
+    jpeg.extend([0xff, 0xd9]);
+    jpeg
+}
+
+#[test]
+fn a_large_progressive_jpeg_stays_in_the_address_space_limit() {
+    // The released image uses musl. The memory functions of glibc reserve more address space, so
+    // glibc cannot decode 24 megapixels with 256 MiB.
+    let (width, height) = if cfg!(target_env = "musl") {
+        (6000, 4000)
+    } else {
+        (4000, 4000)
+    };
+    let dir = TempDir::new("progressive");
+    let path = dir.file("a.jpg", &progressive_jpeg(width, height));
+    let outcome = run(&path, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS, LIMIT);
+    assert!(matches!(outcome, DecodeOutcome::Done { .. }), "{outcome:?}");
 }
 
 #[test]

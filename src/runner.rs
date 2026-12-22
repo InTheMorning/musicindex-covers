@@ -49,6 +49,13 @@ pub struct Validators {
     pub url: Option<String>,
 }
 
+impl Validators {
+    /// Tells if a request can have a condition with these values.
+    pub(crate) fn usable(&self) -> bool {
+        self.url.is_some() && (self.etag.is_some() || self.last_modified.is_some())
+    }
+}
+
 /// The result of an HTTP download for an original.
 #[derive(Debug, Eq, PartialEq)]
 pub enum OriginalOutcome {
@@ -342,7 +349,9 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                     Some(_) => None,
                     None => Some(MISSING_COPIES.to_owned()),
                 }),
-                DecodeOutcome::Refused(reason) | DecodeOutcome::Stopped(reason) => Ok(Some(reason)),
+                DecodeOutcome::Refused(reason)
+                | DecodeOutcome::Unsupported(reason)
+                | DecodeOutcome::Stopped(reason) => Ok(Some(reason)),
             });
             let input_removed = remove_file(&path);
             let output_removed = remove_folder(&output_dir(&path));
@@ -462,13 +471,22 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
 
     fn download(&mut self, cover: &Cover) -> Result<()> {
         let folder = self.version_dir.join(&cover.key);
+        if let Some(values) = self.inputs.state.unsupported(&cover.key)? {
+            let (outcome, answered_at) = self.request(&cover.url, Some(&values));
+            if outcome == OriginalOutcome::NotModified {
+                return self.cover_failure(
+                    cover,
+                    answered_at,
+                    "The original did not change. The decoder does not read its format.".into(),
+                    1,
+                );
+            }
+            return self.save_answer(cover, &folder, outcome, answered_at);
+        }
         // A cover that is due because of the copy rules gets a request with no condition,
         // because a 304 gives no original to decode (R-COVER-5 item 9).
-        let validators = (cover.done
-            && !cover.remake_due()
-            && cover.validators.url.is_some()
-            && (cover.validators.etag.is_some() || cover.validators.last_modified.is_some()))
-        .then_some(&cover.validators);
+        let validators = (cover.done && !cover.remake_due() && cover.validators.usable())
+            .then_some(&cover.validators);
         let (mut outcome, mut answered_at) = self.request(&cover.url, validators);
         // A 304 is an answer only to a request with a condition. Without one, it is a failure.
         if validators.is_some() && outcome == OriginalOutcome::NotModified {
@@ -488,6 +506,17 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
             remove_file(&self.original)?;
             (outcome, answered_at) = self.request(&cover.url, None);
         }
+        self.save_answer(cover, &folder, outcome, answered_at)
+    }
+
+    /// Records the answer of a request. A 304 is a failure here.
+    fn save_answer(
+        &mut self,
+        cover: &Cover,
+        folder: &Path,
+        outcome: OriginalOutcome,
+        answered_at: i64,
+    ) -> Result<()> {
         match outcome {
             OriginalOutcome::Body {
                 etag,
@@ -499,7 +528,7 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                     last_modified,
                     url: validator_url,
                 };
-                self.decode(cover, &folder, &values, answered_at)
+                self.decode(cover, folder, &values, answered_at)
             }
             OriginalOutcome::Throttled { host, retry_after } => {
                 let host = host.to_ascii_lowercase();
@@ -565,6 +594,10 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                 result
             }
             DecodeOutcome::Refused(reason) => self.cover_failure(cover, answered_at, reason, 1),
+            DecodeOutcome::Unsupported(reason) => {
+                self.inputs.state.save_unsupported(&cover.key, values)?;
+                self.cover_failure(cover, answered_at, reason, 1)
+            }
             DecodeOutcome::Stopped(reason) => self.cover_failure(cover, answered_at, reason, 30),
         }
     }
@@ -892,5 +925,132 @@ fn remove_folder(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fakes;
+
+    impl CoverKeys for Fakes {
+        fn key(&self, cover_url: &str) -> String {
+            let number: u32 = cover_url.rsplit('/').next().unwrap().parse().unwrap();
+            format!("{number:032x}")
+        }
+    }
+
+    impl Originals for Fakes {
+        fn download(
+            &mut self,
+            _: &str,
+            _: Option<&Validators>,
+            target: &Path,
+            _: &HashSet<String>,
+        ) -> OriginalOutcome {
+            fs::write(target, b"original").unwrap();
+            OriginalOutcome::Body {
+                etag: None,
+                last_modified: None,
+                validator_url: None,
+            }
+        }
+    }
+
+    impl Decoder for Fakes {
+        fn decode(&self, original: &Path) -> DecodeOutcome {
+            let out = output_dir(original);
+            fs::create_dir(&out).unwrap();
+            let sides = SIDES
+                .iter()
+                .zip(COPY_NAMES)
+                .map(|(&side, name)| {
+                    fs::write(out.join(name), b"copy").unwrap();
+                    SideResult {
+                        side,
+                        kind: crate::Kind::Still,
+                        frames: 1,
+                        bytes: 4,
+                    }
+                })
+                .collect();
+            DecodeOutcome::Done {
+                original_frames: 1,
+                sides,
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_state_file_stops_the_run_and_the_copies_stay() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let copies_dir = dir.path().join("art");
+        let mut state = State::open(&dir.path().join("test.sqlite")).unwrap();
+        let options = RunOptions {
+            work_dir: dir.path().join("work"),
+            index_pause: Duration::ZERO,
+            original_pause: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let run_with = |state: &mut State, feeds: u32| {
+            let inputs = RunInputs {
+                keys: &Fakes,
+                originals: &mut Fakes,
+                decoder: &Fakes,
+                state,
+                copies_dir: &copies_dir,
+                now: "2026-12-21T00:00:00Z".parse().unwrap(),
+                elapsed: &|| Duration::ZERO,
+                options: &options,
+            };
+            let index = |url: &Url| {
+                let count = if url.path().starts_with("/v1") {
+                    feeds
+                } else {
+                    0
+                };
+                let data: Vec<_> = (0..count)
+                    .map(|n| {
+                        serde_json::json!({
+                            "feed_guid": format!("feed-{n}"),
+                            "updated_at": 1,
+                            "episode_count": 0,
+                            "image_url": format!("https://one.example/{n}"),
+                        })
+                    })
+                    .collect();
+                let page = serde_json::json!({"data": data, "pagination": {"has_more": false}});
+                Ok(serde_json::to_vec(&page).unwrap())
+            };
+            run(inputs, index, |_| Ok(u64::MAX))
+        };
+        let report = run_with(&mut state, 1);
+        assert!(report.error.is_none(), "{report:?}");
+        assert_eq!(report.published, 1);
+
+        let pages: u32 = state
+            .db
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        state
+            .db
+            .pragma_update_and_check(None, "max_page_count", pages, |_| Ok(()))
+            .unwrap();
+        let report = run_with(&mut state, 2_000);
+        let error = report.error.expect("the state cannot grow");
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DiskFull),
+            "{error:?}"
+        );
+        for name in COPY_NAMES {
+            let copy = copies_dir.join("v1").join(format!("{:032x}", 0)).join(name);
+            assert_eq!(fs::read(copy).unwrap(), b"copy");
+        }
     }
 }

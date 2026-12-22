@@ -86,6 +86,20 @@ const EARLIER_USES: &str = "
         SELECT c.key, u.feed_group, u.guid FROM uses u JOIN covers c ON c.url = u.url;
 ";
 
+/// The validators of the originals in a format that the decoder does not read (ADR 0161
+/// R-COVER-2 item 10). The next try sends them, so it does not download the same original again.
+/// A row is valid only for the runner version that made it, because a later version can read more
+/// formats. An earlier image can open a state with this table.
+const UNSUPPORTED: &str = "
+    CREATE TABLE IF NOT EXISTS unsupported (
+        key TEXT PRIMARY KEY NOT NULL REFERENCES covers(key) ON DELETE CASCADE,
+        runner TEXT NOT NULL,
+        etag TEXT,
+        last_modified TEXT,
+        validator_url TEXT NOT NULL
+    ) WITHOUT ROWID;
+";
+
 /// The SQLite state of the cover runner.
 #[derive(Debug)]
 pub struct State {
@@ -113,6 +127,7 @@ impl State {
             _ => anyhow::bail!("The SQLite schema version is unsupported. Version {version}."),
         }
         tx.execute_batch(EARLIER_USES)?;
+        tx.execute_batch(UNSUPPORTED)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -414,6 +429,7 @@ impl State {
                  WHERE key = ?1",
                 params![key, frames.original, frames.copies[0], frames.copies[1], frames.rules],
             )?;
+            tx.execute("DELETE FROM unsupported WHERE key = ?", [key])?;
         }
         tx.commit()?;
         Ok(())
@@ -425,6 +441,41 @@ impl State {
             params![key, now, next_try],
         )?;
         Ok(())
+    }
+
+    /// Records the validators of an original in a format that the decoder does not read.
+    pub(crate) fn save_unsupported(&self, key: &str, values: &Validators) -> Result<()> {
+        if values.usable() {
+            self.db.execute(
+                "INSERT OR REPLACE INTO unsupported VALUES (?, ?, ?, ?, ?)",
+                params![
+                    key,
+                    env!("CARGO_PKG_VERSION"),
+                    values.etag,
+                    values.last_modified,
+                    values.url
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unsupported(&self, key: &str) -> Result<Option<Validators>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT etag, last_modified, validator_url FROM unsupported
+                 WHERE key = ? AND runner = ?",
+                [key, env!("CARGO_PKG_VERSION")],
+                |row| {
+                    Ok(Validators {
+                        etag: row.get(0)?,
+                        last_modified: row.get(1)?,
+                        url: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub(crate) fn defer_publish(&self, key: &str, next_try: i64) -> Result<()> {
