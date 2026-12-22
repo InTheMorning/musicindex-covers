@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use musicindex_fetch_guard::{GuardError, GuardedFetch, HopRequest};
+use musicindex_fetch_guard::{GuardError, GuardedFetch, HopRequest, RetryAfter};
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
 
@@ -142,19 +142,15 @@ impl Originals for GuardedOriginals {
                 429 | 503 => {
                     return OriginalOutcome::Throttled {
                         host: hop.url.host_str().unwrap_or_default().to_ascii_lowercase(),
-                        retry_after: hop.retry_after.as_deref().and_then(retry_after),
+                        retry_after: hop
+                            .retry_after
+                            .as_deref()
+                            .and_then(RetryAfter::parse)
+                            .map(|retry| retry.wait(SystemTime::now())),
                     };
                 }
                 status => return OriginalOutcome::Failed(GuardError::Status(status).to_string()),
             }
         }
     }
-}
-
-fn retry_after(value: &str) -> Option<Duration> {
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return value.parse().ok().map(Duration::from_secs);
-    }
-    let date = httpdate::parse_http_date(value).ok()?;
-    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
