@@ -3,6 +3,8 @@
 use std::{
     collections::HashSet,
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
@@ -230,6 +232,39 @@ fn throttling_returns_a_retry_delay_in_seconds() {
         server.download(&server.url("/cover"), None),
         OriginalOutcome::Throttled {
             host: server.mock.address().ip().to_string(),
+            retry_after: Some(Duration::from_secs(120)),
+        }
+    );
+}
+
+#[test]
+fn a_503_with_an_incomplete_body_stops_the_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+        while !request.next().unwrap().unwrap().is_empty() {}
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 120\r\n\
+                  Content-Length: 100\r\n\r\npart",
+            )
+            .unwrap();
+    });
+    let guard = GuardedFetch::new("musicindex-covers-test").accept_address_for_tests(address);
+    let folder = tempfile::tempdir().unwrap();
+    let outcome = GuardedOriginals::with_guard(guard).unwrap().download(
+        &format!("http://{address}/cover"),
+        None,
+        &folder.path().join("original"),
+        &HashSet::new(),
+    );
+    server.join().unwrap();
+    assert_eq!(
+        outcome,
+        OriginalOutcome::Throttled {
+            host: "127.0.0.1".into(),
             retry_after: Some(Duration::from_secs(120)),
         }
     );

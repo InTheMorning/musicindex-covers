@@ -1186,7 +1186,7 @@ dependencies = [
 [[package]]
 name = "musicindex-feed"
 version = "0.1.0"
-source = "git+https://github.com/InTheMorning/musicindex-lib?rev=24f384e421e55030aececf72c31df584a0cdc970#24f384e421e55030aececf72c31df584a0cdc970"
+source = "git+https://github.com/InTheMorning/musicindex-lib?rev=4c5c2c7b54054016ddcab88930c5b6d44427fa54#4c5c2c7b54054016ddcab88930c5b6d44427fa54"
 dependencies = [
  "musicindex-node",
  "serde",
@@ -1197,7 +1197,7 @@ dependencies = [
 [[package]]
 name = "musicindex-fetch-guard"
 version = "0.1.0"
-source = "git+https://github.com/InTheMorning/musicindex-lib?rev=24f384e421e55030aececf72c31df584a0cdc970#24f384e421e55030aececf72c31df584a0cdc970"
+source = "git+https://github.com/InTheMorning/musicindex-lib?rev=4c5c2c7b54054016ddcab88930c5b6d44427fa54#4c5c2c7b54054016ddcab88930c5b6d44427fa54"
 dependencies = [
  "reqwest",
  "tokio",
@@ -1207,7 +1207,7 @@ dependencies = [
 [[package]]
 name = "musicindex-node"
 version = "0.1.0"
-source = "git+https://github.com/InTheMorning/musicindex-lib?rev=24f384e421e55030aececf72c31df584a0cdc970#24f384e421e55030aececf72c31df584a0cdc970"
+source = "git+https://github.com/InTheMorning/musicindex-lib?rev=4c5c2c7b54054016ddcab88930c5b6d44427fa54#4c5c2c7b54054016ddcab88930c5b6d44427fa54"
 dependencies = [
  "serde_json",
 ]
@@ -1215,7 +1215,7 @@ dependencies = [
 [[package]]
 name = "musicindex-runner-common"
 version = "0.1.0"
-source = "git+https://github.com/InTheMorning/musicindex-lib?rev=24f384e421e55030aececf72c31df584a0cdc970#24f384e421e55030aececf72c31df584a0cdc970"
+source = "git+https://github.com/InTheMorning/musicindex-lib?rev=4c5c2c7b54054016ddcab88930c5b6d44427fa54#4c5c2c7b54054016ddcab88930c5b6d44427fa54"
 dependencies = [
  "musicindex-fetch-guard",
  "serde",
@@ -1852,7 +1852,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stophammer-parser"
 version = "0.26.0"
-source = "git+https://github.com/InTheMorning/stophammer-parser?rev=af314fba95be2322ab7626c8bcd53ab4d39cc340#af314fba95be2322ab7626c8bcd53ab4d39cc340"
+source = "git+https://github.com/InTheMorning/stophammer-parser?rev=7c4898dc14bb6ad342ce5549916209e0a983ebbb#7c4898dc14bb6ad342ce5549916209e0a983ebbb"
 dependencies = [
  "chrono",
  "regex",
