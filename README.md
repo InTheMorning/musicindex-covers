@@ -5,9 +5,10 @@ It stores its state in SQLite and checks the originals for changes.
 The runner starts a run at startup and then starts one each hour. Use `--once` for one run.
 The runner uses the AGPL-3.0-only license. [LICENSE](LICENSE)
 
-ADR 0161 defines the cover addresses, image rules and limits. [ADR 0161](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0161-the-cover-runner-and-the-copies-of-the-covers.md)
+ADR 0161 defines the cover addresses, image rules and limits.
+ADR 0160 defines the repository, release and deployment rules.
 
-ADR 0160 defines the repository, release and deployment rules. [ADR 0160](https://github.com/InTheMorning/musicindex/blob/main/docs/adr/0160-the-cover-runner-lives-in-its-own-public-repository.md)
+An ADR is a decision record. These two records are in the repository of the Music Index site, which is not public.
 
 ## Runner settings
 
