@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use musicindex_fetch_guard::GuardError;
 use musicindex_runner_common::{files::write_atomic, index::IndexReader, settings::setting};
@@ -27,6 +27,13 @@ const WEEK: i64 = 7 * DAY;
 const TRACK_LIMIT: usize = 1_000;
 const TRACK_RESERVE: usize = 200;
 const COPY_NAMES: [&str; 2] = ["192.webp", "512.webp"];
+const MISSING_COPIES: &str = "The decoder did not give both copies.";
+const SELF_TEST_ORIGINALS: [(&str, &str, &[u8]); 4] = [
+    ("GIF", "check.gif", include_bytes!("self_test/check.gif")),
+    ("JPEG", "check.jpg", include_bytes!("self_test/check.jpg")),
+    ("PNG", "check.png", include_bytes!("self_test/check.png")),
+    ("WebP", "check.webp", include_bytes!("self_test/check.webp")),
+];
 
 /// Gives the key of an original URL.
 pub trait CoverKeys {
@@ -313,12 +320,41 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                 fs::remove_file(entry.path())?;
             }
         }
+        self.check_decoders()?;
         self.total_bytes = self.inputs.state.inventory(inventory(&self.version_dir)?)?;
         self.stopped_hosts.extend(
             self.inputs
                 .state
                 .active_host_waits(self.inputs.now.timestamp())?,
         );
+        Ok(())
+    }
+
+    fn check_decoders(&self) -> Result<()> {
+        for (format, name, bytes) in SELF_TEST_ORIGINALS {
+            let path = self.inputs.options.work_dir.join(name);
+            let written = fs::write(&path, bytes);
+            let outcome = written.and_then(|()| match self.inputs.decoder.decode(&path) {
+                DecodeOutcome::Done {
+                    original_frames,
+                    sides,
+                } => Ok(match decoded_copies(&path, original_frames, &sides)? {
+                    Some(_) => None,
+                    None => Some(MISSING_COPIES.to_owned()),
+                }),
+                DecodeOutcome::Refused(reason) | DecodeOutcome::Stopped(reason) => Ok(Some(reason)),
+            });
+            let input_removed = remove_file(&path);
+            let output_removed = remove_folder(&output_dir(&path));
+            if let Some(reason) =
+                outcome.with_context(|| format!("The {format} test files could not be used."))?
+            {
+                bail!("The {format} test decode failed. {reason}");
+            }
+            input_removed
+                .and(output_removed)
+                .with_context(|| format!("The {format} test files could not be removed."))?;
+        }
         Ok(())
     }
 
@@ -511,8 +547,16 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
                 original_frames,
                 sides,
             } => {
-                let result = copy_frames(original_frames, &sides)
-                    .and_then(|frames| self.publish(cover, folder, values, answered_at, &frames));
+                let result = match decoded_copies(&self.original, original_frames, &sides) {
+                    Ok(Some((frames, bytes))) => {
+                        self.publish(cover, folder, values, answered_at, &frames, bytes)
+                    }
+                    // A faulty decode process must not stop the run for the other covers.
+                    Ok(None) => {
+                        return self.cover_failure(cover, answered_at, MISSING_COPIES.into(), 30);
+                    }
+                    Err(error) => Err(error.into()),
+                };
                 if result.is_err() {
                     // The decode did not stop, so the 30-day wait of a stopped decode does not
                     // apply (ADR 0161 R-COVER-6 item 4). The next run tries again.
@@ -548,13 +592,9 @@ impl<S: FnMut(&Path) -> io::Result<u64>> Runner<'_, S> {
         values: &Validators,
         answered_at: i64,
         frames: &Frames,
+        bytes: [u64; 2],
     ) -> Result<()> {
         let decoded = output_dir(&self.original);
-        let bytes = copy_sizes(&decoded)?;
-        ensure!(
-            bytes.iter().all(|&size| size > 0),
-            "The decoder did not write both copies."
-        );
         let size = bytes[0].saturating_add(bytes[1]);
         let earlier = cover.bytes[0].saturating_add(cover.bytes[1]);
         if !self.can_write(size, earlier)? {
@@ -743,20 +783,32 @@ fn track_plan<'a>(
 }
 
 /// Gives the frame values of a decode for the state (R-COVER-5 item 9 sub-item 1).
-fn copy_frames(original: u32, sides: &[SideResult]) -> Result<Frames> {
+/// Gives the frames and the sizes of the copies in `output_dir(original)`.
+///
+/// Gives `None` when the report or the folder does not have both copies. The decode process reads
+/// data from unknown hosts, so its report can be false.
+fn decoded_copies(
+    original: &Path,
+    original_frames: u32,
+    sides: &[SideResult],
+) -> io::Result<Option<(Frames, [u64; 2])>> {
     let mut copies = [0; 2];
     for (frames, side) in copies.iter_mut().zip(SIDES) {
-        *frames = sides
-            .iter()
-            .find(|result| result.side == side)
-            .map(|result| result.frames)
-            .context("The decoder did not report both copies.")?;
+        let Some(result) = sides.iter().find(|result| result.side == side) else {
+            return Ok(None);
+        };
+        *frames = result.frames;
     }
-    Ok(Frames {
-        original,
+    let bytes = copy_sizes(&output_dir(original))?;
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    let frames = Frames {
+        original: original_frames,
         copies,
         rules: COPY_RULES,
-    })
+    };
+    Ok(Some((frames, bytes)))
 }
 
 fn backoff(failures: u32, max_days: i64) -> i64 {

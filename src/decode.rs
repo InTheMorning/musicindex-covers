@@ -4,8 +4,7 @@
 //! frame in memory at a time.
 
 use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+use std::io::{BufReader, Seek};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -261,16 +260,26 @@ fn limits(options: &DecodeOptions) -> Limits {
     limits
 }
 
-fn open(path: &Path) -> Result<BufReader<File>, DecodeError> {
-    File::open(path)
-        .map(BufReader::new)
-        .map_err(|error| DecodeError::Failed(format!("cannot open {}: {error}", path.display())))
+fn reader_at_start(input: &File) -> Result<BufReader<File>, DecodeError> {
+    let mut file = input.try_clone().map_err(|error| {
+        DecodeError::Failed(format!(
+            "The decoder could not duplicate the input descriptor. {error}"
+        ))
+    })?;
+    file.rewind().map_err(|error| {
+        DecodeError::Failed(format!(
+            "The decoder could not rewind the original. {error}"
+        ))
+    })?;
+    Ok(BufReader::new(file))
 }
 
-fn detect_format(path: &Path) -> Result<ImageFormat, DecodeError> {
-    let reader = ImageReader::new(open(path)?)
+fn detect_format(input: &File) -> Result<ImageFormat, DecodeError> {
+    let reader = ImageReader::new(reader_at_start(input)?)
         .with_guessed_format()
-        .map_err(|error| DecodeError::Failed(format!("cannot read {}: {error}", path.display())))?;
+        .map_err(|error| {
+            DecodeError::Failed(format!("The decoder could not read the original. {error}"))
+        })?;
     match reader.format() {
         Some(
             format @ (ImageFormat::Gif | ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP),
@@ -292,11 +301,11 @@ struct Anim {
 /// Opens the frames of a GIF, an animated PNG or an animated WebP.
 /// Gives `None` when the file has only one image.
 fn open_anim(
-    path: &Path,
+    input: &File,
     format: ImageFormat,
     options: &DecodeOptions,
 ) -> Result<Option<Anim>, DecodeError> {
-    let reader = open(path)?;
+    let reader = reader_at_start(input)?;
     let limits = limits(options);
     match format {
         ImageFormat::Gif => {
@@ -512,7 +521,7 @@ fn byte_limit(side: u32, options: &DecodeOptions) -> u64 {
 }
 
 fn animated(
-    path: &Path,
+    input: &File,
     format: ImageFormat,
     first: Anim,
     options: &DecodeOptions,
@@ -525,7 +534,7 @@ fn animated(
     let mut targets = SIDES.to_vec();
     let mut copies = Vec::new();
     for doubles in 0..=MAX_STEP_DOUBLES {
-        let anim = open_anim(path, format, options)?.ok_or_else(|| {
+        let anim = open_anim(input, format, options)?.ok_or_else(|| {
             DecodeError::Failed("the original changed during the decode".to_owned())
         })?;
         let mut over_limit = Vec::new();
@@ -573,11 +582,11 @@ fn animated(
 }
 
 fn still(
-    path: &Path,
+    input: &File,
     format: ImageFormat,
     options: &DecodeOptions,
 ) -> Result<Decoded, DecodeError> {
-    let mut reader = ImageReader::with_format(open(path)?, format);
+    let mut reader = ImageReader::with_format(reader_at_start(input)?, format);
     reader.limits(limits(options));
     let mut decoder = reader.into_decoder().map_err(|e| refuse(&e))?;
     let (width, height) = decoder.dimensions();
@@ -602,16 +611,20 @@ fn still(
 /// The pixel check reads only the headers, before the decode (R-COVER-6 item 2).
 /// The function calls `on_animated` when the original has an animation, before it reads
 /// the frames. A GIF counts as an animation here, also when it has only one frame.
+/// The decoder reads one pass at a time because the file descriptors share a position.
+///
+/// # Errors
+/// Returns an error if the original is invalid, exceeds a limit, or cannot be read or encoded.
 pub fn decode_file(
-    path: &Path,
+    input: &File,
     options: &DecodeOptions,
     on_animated: impl FnOnce(),
 ) -> Result<Decoded, DecodeError> {
     let start = Instant::now();
-    let format = detect_format(path)?;
-    if let Some(anim) = open_anim(path, format, options)? {
+    let format = detect_format(input)?;
+    if let Some(anim) = open_anim(input, format, options)? {
         on_animated();
-        return animated(path, format, anim, options, start);
+        return animated(input, format, anim, options, start);
     }
-    still(path, format, options)
+    still(input, format, options)
 }

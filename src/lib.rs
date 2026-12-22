@@ -8,6 +8,7 @@ pub mod decode;
 mod limits;
 mod originals;
 pub mod process;
+mod restrict;
 mod runner;
 mod state;
 
@@ -21,6 +22,7 @@ pub use process::{
     DEFAULT_MAX_PIXELS, DEFAULT_STILL_TIME_LIMIT, DecodeLimits, DecodeOutcome, Report, output_dir,
     run_decode, run_decode_with_exe,
 };
+pub use restrict::restrict_decode;
 
 pub use runner::{
     CoverKeys, Decoder, DiskLimit, OriginalOutcome, Originals, ProcessDecoder, RunInputs,

@@ -73,6 +73,7 @@ impl Originals for Downloads {
 /// the two copies, in the order of `SIDES`.
 struct Decode {
     outcome: Option<DecodeOutcome>,
+    fail_self_test: bool,
     frames: (u32, [u32; 2]),
     copies: [&'static [u8]; 2],
     clock: Rc<Cell<Duration>>,
@@ -81,9 +82,13 @@ struct Decode {
 
 impl Decoder for Decode {
     fn decode(&self, original: &Path) -> DecodeOutcome {
-        self.clock.set(self.clock.get() + self.duration);
-        if let Some(outcome) = &self.outcome {
-            return outcome.clone();
+        if original.file_name().unwrap() == "original" {
+            self.clock.set(self.clock.get() + self.duration);
+            if let Some(outcome) = &self.outcome {
+                return outcome.clone();
+            }
+        } else if self.fail_self_test && original.extension().unwrap() == "jpg" {
+            return DecodeOutcome::Stopped("The decoder stopped.".into());
         }
         assert!(original.is_file());
         let out = output_dir(original);
@@ -148,6 +153,7 @@ impl Fixture {
             },
             decode: Decode {
                 outcome: None,
+                fail_self_test: false,
                 frames: (1, [1, 1]),
                 copies: [b"small", b"large"],
                 clock: Rc::clone(&clock),
@@ -1127,6 +1133,37 @@ fn empty_state_preserves_existing_copies_until_the_first_track_read() {
 }
 
 #[test]
+fn a_failed_decode_self_test_stops_the_run_before_index_requests_or_state_changes() {
+    let mut fixture = Fixture::new();
+    let index = |url: &Url| list(url, vec![feed("one", 1, 0, Some(A))]);
+    assert_eq!(fixture.run(monday(), index).published, 1);
+    fs::remove_file(fixture.copies(A).join("192.webp")).unwrap();
+    let cover_row = |db: &Connection| {
+        db.query_row("SELECT * FROM covers", [], |row| {
+            (0..row.as_ref().column_count())
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap()
+    };
+    let before = cover_row(&fixture.db());
+    fixture.decode.fail_self_test = true;
+    let mut requests = 0;
+    let report = fixture.run(monday() + TimeDelta::days(1), |url| {
+        requests += 1;
+        index(url)
+    });
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("JPEG"), "{error}");
+    assert!(error.contains("The decoder stopped."), "{error}");
+    assert_eq!(requests, 0);
+    assert_eq!(report.downloads, 0);
+    assert_eq!(fixture.downloads.calls.len(), 1);
+    assert_eq!(cover_row(&fixture.db()), before);
+    assert_eq!(fs::read_dir(&fixture.options.work_dir).unwrap().count(), 0);
+}
+
+#[test]
 fn stopped_decode_records_attempt_and_delays_the_next_download() {
     let mut fixture = Fixture::new();
     fixture.decode.outcome = Some(DecodeOutcome::Stopped("The decoder stopped.".into()));
@@ -1150,6 +1187,48 @@ fn stopped_decode_records_attempt_and_delays_the_next_download() {
         fixture.run(monday() + TimeDelta::days(30), index).published,
         1
     );
+}
+
+#[test]
+fn a_false_report_of_the_decoder_delays_one_cover_and_does_not_stop_the_run() {
+    let done = |sides: Vec<SideResult>| DecodeOutcome::Done {
+        original_frames: 1,
+        sides,
+    };
+    let both = SIDES
+        .map(|side| SideResult {
+            side,
+            kind: Kind::Still,
+            frames: 1,
+            bytes: 1,
+        })
+        .to_vec();
+    // The first report has no copies. The second report names two copies that do not exist.
+    for outcome in [done(Vec::new()), done(both)] {
+        let mut fixture = Fixture::new();
+        fixture.decode.outcome = Some(outcome);
+        let index = |url: &Url| {
+            list(
+                url,
+                vec![feed("one", 2, 0, Some(A)), feed("two", 1, 0, Some(C))],
+            )
+        };
+        let report = fixture.run(monday(), index);
+        assert_good(&report);
+        // The run continued with the second cover.
+        assert_eq!(report.downloads, 2);
+        assert_eq!(report.published, 0);
+        assert_eq!(report.issues.len(), 2);
+        assert_eq!(
+            fixture.run(monday() + TimeDelta::days(29), index).downloads,
+            0
+        );
+        fixture.decode.outcome = None;
+        assert_eq!(
+            fixture.run(monday() + TimeDelta::days(30), index).published,
+            2
+        );
+    }
 }
 
 #[test]

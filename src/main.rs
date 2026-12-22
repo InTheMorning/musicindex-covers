@@ -1,11 +1,14 @@
 //! Runs the cover service and its decode command.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,7 +18,7 @@ use musicindex_covers::{
     DEFAULT_BYTE_LIMITS, DEFAULT_FURTHER_TRY_TIME, DEFAULT_MAX_ADDRESS_SPACE, DEFAULT_MAX_PIXELS,
     DEFAULT_STILL_TIME_LIMIT, DecodeError, DecodeOptions, GuardedOriginals, LibCoverKeys,
     ProcessDecoder, Report, RunInputs, RunOptions, RunReport, SIDES, State, available_space,
-    cover_user_agent, decode_file, run,
+    cover_user_agent, decode_file, restrict_decode, run,
 };
 use musicindex_runner_common::{fetch::GuardAdapter, settings::setting};
 
@@ -37,6 +40,52 @@ struct Args {
     still_time_limit: Duration,
     further_try_time: Duration,
     test_sleep: Option<u64>,
+    test_action: Option<TestAction>,
+}
+
+#[derive(Clone, Copy)]
+enum TestAction {
+    Open,
+    Write,
+    Socket,
+    Process,
+    Thread,
+    None,
+}
+
+impl TestAction {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "open" => Ok(Self::Open),
+            "write" => Ok(Self::Write),
+            "socket" => Ok(Self::Socket),
+            "process" => Ok(Self::Process),
+            "thread" => Ok(Self::Thread),
+            "none" => Ok(Self::None),
+            _ => Err(format!("unknown test action {value}")),
+        }
+    }
+
+    fn run(self, args: &Args) {
+        match self {
+            Self::Open => {
+                let _ = File::open(&args.input);
+            }
+            Self::Write => {
+                let _ = fs::write(args.out.join("test-action"), b"test");
+            }
+            Self::Socket => {
+                let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+            }
+            Self::Process => {
+                let _ = Command::new("/bin/true").status();
+            }
+            Self::Thread => {
+                let _ = thread::Builder::new().spawn(|| ());
+            }
+            Self::None => {}
+        }
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -51,6 +100,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut still_time_limit = DEFAULT_STILL_TIME_LIMIT;
     let mut further_try_time = DEFAULT_FURTHER_TRY_TIME;
     let mut test_sleep = None;
+    let mut test_action = None;
     let mut rest = args[1..].iter();
     while let Some(name) = rest.next() {
         let value = rest
@@ -71,6 +121,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--further-try-limit-ms" => further_try_time = Duration::from_millis(number(value)?),
             // Hidden argument for the tests: the process waits and does nothing else.
             "--test-sleep" => test_sleep = Some(number(value)?),
+            "--test-action" => test_action = Some(TestAction::parse(value)?),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -83,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         still_time_limit,
         further_try_time,
         test_sleep,
+        test_action,
     })
 }
 
@@ -96,11 +148,15 @@ fn print_report(report: &Report) {
 /// Stops the process after `limit` when the original is not animated (R-COVER-6 item 2).
 ///
 /// The parent process applies the longer time limit of an animated original.
-fn start_still_time_limit(limit: Duration, animated: Arc<AtomicBool>) -> std::io::Result<()> {
+fn start_still_time_limit(limit: Duration, animated: Arc<AtomicBool>) -> Result<()> {
+    let (started, ready) = mpsc::channel();
     thread::Builder::new()
         // The thread does almost nothing, so it takes little of the address space limit.
         .stack_size(64 * 1024)
         .spawn(move || {
+            if started.send(()).is_err() {
+                return;
+            }
             thread::sleep(limit);
             if !animated.load(Ordering::Relaxed) {
                 eprintln!(
@@ -109,24 +165,53 @@ fn start_still_time_limit(limit: Duration, animated: Arc<AtomicBool>) -> std::io
                 );
                 std::process::exit(3);
             }
-        })
-        .map(|_| ())
+        })?;
+    // Wait for the thread to start before the filter disables thread creation.
+    ready.recv()?;
+    Ok(())
 }
 
-fn run_decode_command(args: &Args) -> ExitCode {
-    // The limit comes first, before the process opens the file (R-COVER-6 item 2).
-    if let Err(error) = rlimit::setrlimit(
+fn prepare_decode(args: &Args, animated: Arc<AtomicBool>) -> Result<(File, [File; 2])> {
+    rlimit::setrlimit(
         rlimit::Resource::AS,
         args.max_address_space,
         args.max_address_space,
-    ) {
-        eprintln!("cannot set the address space limit: {error}");
-        return ExitCode::from(1);
-    }
+    )
+    .context("The process could not set the address space limit.")?;
+    rlimit::setrlimit(rlimit::Resource::FSIZE, 8 * 1024 * 1024, 8 * 1024 * 1024)
+        .context("The process could not set the file size limit.")?;
+    // The kernel ignores the limit 0 when it sends a core dump to a program (core(5)). It treats
+    // the limit 1 as a special case and starts no program. The tests examine this.
+    rlimit::setrlimit(rlimit::Resource::CORE, 1, 1)
+        .context("The process could not set the core dump limit.")?;
+    let input = File::open(&args.input)
+        .with_context(|| format!("The process could not open {}.", args.input.display()))?;
+    fs::create_dir_all(&args.out).context("The process could not create the output folder.")?;
+    let open_output = |side| {
+        let path = args.out.join(format!("{side}.webp"));
+        File::create(&path)
+            .with_context(|| format!("The process could not open {}.", path.display()))
+    };
+    let [small, large] = SIDES;
+    let outputs = [open_output(small)?, open_output(large)?];
+    start_still_time_limit(args.still_time_limit, animated)
+        .context("The process could not start the time limit for a still original.")?;
+    restrict_decode().context("The process could not install the system call filter.")?;
+    Ok((input, outputs))
+}
+
+fn run_decode_command(args: &Args) -> ExitCode {
     let animated = Arc::new(AtomicBool::new(false));
-    if let Err(error) = start_still_time_limit(args.still_time_limit, Arc::clone(&animated)) {
-        eprintln!("cannot start the time limit of a still original: {error}");
-        return ExitCode::from(1);
+    let (input, outputs) = match prepare_decode(args, Arc::clone(&animated)) {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("{error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(action) = args.test_action {
+        action.run(args);
+        return ExitCode::SUCCESS;
     }
     if let Some(seconds) = args.test_sleep {
         std::thread::sleep(Duration::from_secs(seconds));
@@ -138,20 +223,18 @@ fn run_decode_command(args: &Args) -> ExitCode {
         byte_limits: args.byte_limits,
         further_try_time: args.further_try_time,
     };
-    match decode_file(&args.input, &options, || {
+    match decode_file(&input, &options, || {
         animated.store(true, Ordering::Relaxed);
     }) {
         Ok(decoded) => {
-            if let Err(error) = fs::create_dir_all(&args.out) {
-                eprintln!("cannot make the output folder: {error}");
-                return ExitCode::from(1);
-            }
             let mut sides = Vec::new();
-            for (copy, side) in decoded.copies.into_iter().zip(SIDES) {
-                let path = args.out.join(format!("{side}.webp"));
-                if let Err(error) = fs::write(&path, &copy.bytes) {
-                    eprintln!("cannot write {}: {error}", path.display());
-                    return ExitCode::from(1);
+            for (copy, mut output) in decoded.copies.into_iter().zip(outputs) {
+                if let Err(error) = output.write_all(&copy.bytes) {
+                    eprintln!(
+                        "The process could not write {}.webp. {error}",
+                        copy.result.side
+                    );
+                    return ExitCode::FAILURE;
                 }
                 sides.push(copy.result);
             }

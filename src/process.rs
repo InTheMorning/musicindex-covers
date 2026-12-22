@@ -159,6 +159,7 @@ fn spawn_and_wait(
         command.arg("--test-sleep").arg(seconds.to_string());
     }
     let mut child = match command
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

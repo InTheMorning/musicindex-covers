@@ -19,6 +19,8 @@ zenwebp = "=0.4.6"
 image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
 moxcms = "0.8"
 rlimit = "0.12"
+seccompiler = "=0.5.0"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

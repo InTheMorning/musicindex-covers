@@ -1,11 +1,12 @@
 //! Tests of the decode command (ADR 0161 R-COVER-2 and R-COVER-6).
 //!
-//! Each test makes its original in code, runs the decode process of the real binary
-//! and decodes the copies again.
+//! These tests use generated images to examine the decode process and its copies.
 
 use std::fs;
 use std::io::Cursor;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use image::codecs::gif::{GifEncoder, Repeat};
@@ -22,6 +23,98 @@ use zenwebp::{EncoderConfig, PixelLayout};
 
 const EXE: &str = env!("CARGO_BIN_EXE_musicindex-covers");
 const LIMIT: Duration = Duration::from_secs(60);
+
+#[test]
+fn the_filter_stops_each_forbidden_action() {
+    let dir = TempDir::new("forbidden");
+    let input = dir.file("original", b"test");
+    for action in ["open", "write", "socket", "process", "thread"] {
+        let status = Command::new(EXE)
+            .args(["decode", "--input"])
+            .arg(&input)
+            .arg("--out")
+            .arg(output_dir(&input))
+            .args(["--test-action", action])
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(31), "{action}: {status}");
+        assert!(!status.core_dumped(), "{action}: {status}");
+    }
+    assert!(!output_dir(&input).join("test-action").exists());
+}
+
+#[test]
+fn the_filter_permits_the_process_to_exit() {
+    let dir = TempDir::new("allowed");
+    let input = dir.file("original", b"test");
+    let status = Command::new(EXE)
+        .args(["decode", "--input"])
+        .arg(&input)
+        .arg("--out")
+        .arg(output_dir(&input))
+        .args(["--test-action", "none"])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn the_decode_process_has_no_parent_environment() {
+    const VARIABLE: &str = "COVERS_TEST_PARENT_ENV";
+    if std::env::var_os(VARIABLE).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_decode_process_has_no_parent_environment"])
+            .env(VARIABLE, "present")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+
+    let dir = TempDir::new("environment");
+    let input = dir.file("original", b"test");
+    // A committed file, because a process that starts at the same time can keep a new file
+    // open for writing. The start of the program then fails.
+    let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/print-variable.sh");
+    let outcome = run_decode_with_exe(&exe, &input, &DecodeLimits::default(), None);
+    assert_eq!(
+        outcome,
+        DecodeOutcome::Stopped("exit code 1: absent".into())
+    );
+}
+
+#[test]
+fn the_included_originals_give_two_copies() {
+    let dir = TempDir::new("self-test");
+    for (name, bytes) in [
+        (
+            "check.gif",
+            include_bytes!("../src/self_test/check.gif").as_slice(),
+        ),
+        (
+            "check.jpg",
+            include_bytes!("../src/self_test/check.jpg").as_slice(),
+        ),
+        (
+            "check.png",
+            include_bytes!("../src/self_test/check.png").as_slice(),
+        ),
+        (
+            "check.webp",
+            include_bytes!("../src/self_test/check.webp").as_slice(),
+        ),
+    ] {
+        assert!(bytes.len() <= 2048, "{name}");
+        let input = dir.file(name, bytes);
+        let (sides, files) = decode(&input);
+        assert_eq!(sides.len(), 2, "{name}");
+        assert!(files.iter().all(|file| !file.is_empty()), "{name}");
+    }
+}
 
 /// A folder under `target/` that the test removes at its end.
 struct TempDir(PathBuf);
