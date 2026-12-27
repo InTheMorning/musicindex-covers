@@ -57,6 +57,9 @@ Install `rsync` on your computer and on the VPS. Make sure you can connect to th
 The script transfers `compose.yaml` to the VPS. Then it pulls the image on the VPS.
 It writes `.env` and updates the container only after the VPS has the image.
 
+The script examines the container two times, 20 seconds apart.
+It stops with an error if the container does not run or if Docker starts it again in that time.
+
 You can start the script immediately after you push the tag of a release.
 While the VPS cannot pull the image, the script tries again each 15 seconds.
 For an image from `ghcr.io`, the script also reads the state of the Release run of the tag from GitHub.

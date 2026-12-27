@@ -76,19 +76,13 @@ release_state() {
 
 # Pulls the image on the VPS. Waits while the Release workflow of GitHub makes the image.
 wait_for_image() {
-    local settings repository="" state error waited=0 told=0 complete=0
+    local repository="" state error waited=0 told=0 complete=0
     local limit="${DEPLOY_WAIT_SECONDS:-1800}" pause=15
-    # The environment has priority over the .env file of an earlier deploy.
-    settings="COVERS_VERSION=$(quote_remote_path "$version")"
-    settings+=" COVERS_ART_DIR=$(quote_remote_path "$COVERS_ART_DIR")"
-    if [[ -n "$GHCR_PREFIX" ]]; then
-        settings+=" COVERS_IMAGE=$(quote_remote_path "$GHCR_PREFIX/musicindex-covers")"
-    fi
     # The run of GitHub tells nothing about an image in a different registry.
     if [[ -z "$GHCR_PREFIX" || "$GHCR_PREFIX" == ghcr.io/* ]] && command -v curl >/dev/null; then
         repository="$(github_repository)"
     fi
-    while ! error="$(ssh -- "$VPS" "cd -- $remote_deploy_dir && $settings docker compose pull --quiet" 2>&1)"; do
+    while ! error="$(ssh -- "$VPS" "cd -- $remote_deploy_dir && docker compose --env-file .env.new pull --quiet" 2>&1)"; do
         state=unknown
         if [[ -n "$repository" ]]; then
             state="$(release_state "$repository")"
@@ -133,6 +127,24 @@ wait_for_image() {
     printf 'The VPS has the image of version %s.\n' "$version"
 }
 
+# Gives the text of .env.
+env_file() {
+    write_setting COVERS_VERSION "$version"
+    write_setting COVERS_ART_DIR "$COVERS_ART_DIR"
+    if [[ -n "$GHCR_PREFIX" ]]; then
+        write_setting COVERS_IMAGE "$GHCR_PREFIX/musicindex-covers"
+    fi
+    if [[ -n "$COVERS_INDEX" ]]; then
+        write_setting COVERS_INDEX "$COVERS_INDEX"
+    fi
+    if [[ -n "$COVERS_CONTACT_URL" ]]; then
+        write_setting COVERS_CONTACT_URL "$COVERS_CONTACT_URL"
+    fi
+}
+
+# A bad value stops the script here, before a change on the VPS.
+env_text="$(env_file)"
+
 remote_art_dir="$(quote_remote_path "$COVERS_ART_DIR")"
 remote_deploy_dir="$(quote_remote_path "$VPS_DIR")"
 if ! ssh -- "$VPS" "test -d $remote_art_dir"; then
@@ -145,25 +157,33 @@ fi
 ssh -- "$VPS" "mkdir -p -- $remote_deploy_dir"
 rsync -av --secluded-args -- "$script_dir/compose.yaml" "$VPS:$VPS_DIR/"
 
-# The script writes .env only after the VPS has the image. An .env file with a version that
+# The last line proves that all the text arrived.
+printf '%s\n# complete\n' "$env_text" | ssh -- "$VPS" "cd -- $remote_deploy_dir &&
+    cat > .env.new && tail -n 1 .env.new | grep -qx '# complete'"
+
+# The new file replaces .env only after the VPS has the image. An .env file with a version that
 # has no image prevents a start of the runner.
 wait_for_image
+ssh -- "$VPS" "cd -- $remote_deploy_dir && mv -f .env.new .env"
 
-{
-    write_setting COVERS_VERSION "$version"
-    write_setting COVERS_ART_DIR "$COVERS_ART_DIR"
-    if [[ -n "$GHCR_PREFIX" ]]; then
-        write_setting COVERS_IMAGE "$GHCR_PREFIX/musicindex-covers"
+# The image has no health check. The script examines the container two times, 20 seconds apart.
+# It fails if the container does not run or if Docker started it again between the two times.
+ssh -- "$VPS" "cd -- $remote_deploy_dir || exit 1
+    container_state() {
+        docker inspect --format '{{.State.Status}} {{.RestartCount}}' \"\$(docker compose ps --all --quiet covers)\"
+    }
+    result=1
+    if docker compose up -d; then
+        first=\$(container_state)
+        sleep 20
+        second=\$(container_state)
+        case \"\$second\" in
+            'running '*) if [ \"\$first\" = \"\$second\" ]; then result=0; fi ;;
+        esac
     fi
-    if [[ -n "$COVERS_INDEX" ]]; then
-        write_setting COVERS_INDEX "$COVERS_INDEX"
+    docker compose ps --all
+    docker compose logs --tail 20 covers
+    if [ \"\$result\" -ne 0 ]; then
+        echo 'The runner did not start correctly. Read the log above.' >&2
     fi
-    if [[ -n "$COVERS_CONTACT_URL" ]]; then
-        write_setting COVERS_CONTACT_URL "$COVERS_CONTACT_URL"
-    fi
-} | ssh -- "$VPS" "cd -- $remote_deploy_dir && cat > .env"
-
-ssh -- "$VPS" "cd -- $remote_deploy_dir &&
-    docker compose up -d &&
-    docker compose ps &&
-    docker compose logs --tail 20 covers"
+    exit \"\$result\""
